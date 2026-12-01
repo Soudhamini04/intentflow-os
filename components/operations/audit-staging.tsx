@@ -94,33 +94,49 @@ export function AuditStaging({ logs = [] }: AuditStagingProps) {
                     <th className="pb-2 font-medium">Role</th>
                     <th className="pb-2 font-medium">Action</th>
                     <th className="pb-2 font-medium">Target</th>
+                    <th className="pb-2 font-medium">State Diff (Before → After)</th>
                     <th className="pb-2 text-right font-medium">Status</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line">
                   {logs.map((log) => (
                     <tr key={log.id} className="group hover:bg-surface-elevated/50">
-                      <td className="py-3 font-mono text-[11px] text-muted whitespace-nowrap">
+                      <td className="py-3 pr-3 font-mono text-[11px] text-muted whitespace-nowrap">
                         {log.timestamp.slice(0, 19).replace("T", " ")}
                       </td>
-                      <td className="py-3 text-ink">
+                      <td className="py-3 pr-3 text-ink">
                         {log.actorEmail || "System Agent"}
                       </td>
-                      <td className="py-3">
+                      <td className="py-3 pr-3">
                         <span className="rounded bg-surface-elevated px-1.5 py-0.5 font-mono text-[10px] text-muted uppercase">
                           {log.actorRole || "system"}
                         </span>
                       </td>
-                      <td className="py-3">
+                      <td className="py-3 pr-3">
                         <span className="rounded-[3px] border border-line bg-surface-elevated px-1.5 py-0.5 font-mono text-[10px] text-ink">
                           {log.actionType}
                         </span>
                       </td>
-                      <td className="py-3 text-muted font-mono text-[11px]">
+                      <td className="py-3 pr-3 text-muted font-mono text-[11px]">
                         {log.targetId || "—"}
                       </td>
+                      <td className="py-3 pr-3 font-mono text-[10px] text-muted max-w-xs">
+                        {Object.keys(log.payloadDiff).length > 0 ? (
+                          <code className="block truncate" title={JSON.stringify(log.payloadDiff)}>
+                            {JSON.stringify(log.payloadDiff)}
+                          </code>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
                       <td className="py-3 text-right">
-                        <span className="rounded bg-success/15 px-2 py-0.5 font-mono text-[10px] text-success">
+                        <span
+                          className={
+                            log.outcomeStatus === "SUCCESS"
+                              ? "rounded bg-success/15 px-2 py-0.5 font-mono text-[10px] text-success"
+                              : "rounded bg-error/15 px-2 py-0.5 font-mono text-[10px] text-error"
+                          }
+                        >
                           {log.outcomeStatus}
                         </span>
                       </td>

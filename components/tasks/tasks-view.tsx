@@ -7,14 +7,14 @@ import {
   Search,
 } from "lucide-react";
 import { useSearchParams } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { focusRing } from "@/components/shell/focus";
 import { TaskDrawer } from "@/components/tasks/task-drawer";
 import { Avatar } from "@/components/ui/avatar";
 import { PriorityBadge, StatusBadge } from "@/components/ui/badge";
 import { EmptyState } from "@/components/ui/empty-state";
 import { getDaysOverdue, isTaskOverdue } from "@/lib/metrics";
-import type { Priority, Project, Task, TeamMember } from "@/lib/types";
+import type { Priority, Project, Role, Task, TeamMember } from "@/lib/types";
 import { cn } from "@/lib/cn";
 
 type TasksViewProps = {
@@ -22,6 +22,9 @@ type TasksViewProps = {
   projects: Project[];
   members: TeamMember[];
   referenceDate?: string;
+  userRole?: Role;
+  currentMemberId?: string | null;
+  isAuthenticated?: boolean;
 };
 
 type SortField = "dueDate" | "priority" | "identifier" | "title" | "status";
@@ -39,21 +42,14 @@ export function TasksView({
   projects,
   members,
   referenceDate,
+  userRole = "viewer",
+  currentMemberId = null,
+  isAuthenticated = false,
 }: TasksViewProps) {
   const searchParams = useSearchParams();
   const initialSearch = searchParams.get("search") ?? "";
   const initialProject = searchParams.get("project") ?? "all";
   const initialPriority = searchParams.get("priority") ?? "all";
-
-  const [mountedReferenceDate, setMountedReferenceDate] = useState<string | undefined>(referenceDate);
-
-  useEffect(() => {
-    if (!referenceDate) {
-      setMountedReferenceDate(new Date().toISOString().split("T")[0]);
-    }
-  }, [referenceDate]);
-
-  const activeReferenceDate = referenceDate ?? mountedReferenceDate;
 
   const [search, setSearch] = useState(initialSearch);
   const [projectFilter, setProjectFilter] = useState(initialProject);
@@ -62,7 +58,12 @@ export function TasksView({
   const [assigneeFilter, setAssigneeFilter] = useState<string>("all");
   const [sortField, setSortField] = useState<SortField>("dueDate");
   const [sortDirection, setSortDirection] = useState<SortDirection>("asc");
-  const [selectedTask, setSelectedTask] = useState<Task | null>(null);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+
+  const selectedTask = useMemo(
+    () => (selectedTaskId ? tasks.find((t) => t.id === selectedTaskId) ?? null : null),
+    [tasks, selectedTaskId],
+  );
 
   const projectMap = useMemo(
     () => new Map(projects.map((p) => [p.id, p])),
@@ -366,22 +367,36 @@ export function TasksView({
                   const assignee = task.assigneeId
                     ? memberMap.get(task.assigneeId)
                     : null;
-                  const isOverdue = isTaskOverdue(task, activeReferenceDate);
-                  const daysOverdue = getDaysOverdue(task, activeReferenceDate);
+                  const isOverdue = isTaskOverdue(task, referenceDate);
+                  const daysOverdue = getDaysOverdue(task, referenceDate);
+                  const isSelected = selectedTask?.id === task.id;
 
                   return (
                     <tr
                       key={task.id}
-                      onClick={() => setSelectedTask(task)}
-                      className="cursor-pointer transition-colors hover:bg-surface-elevated"
+                      onClick={() => setSelectedTaskId(task.id)}
+                      className={cn(
+                        "cursor-pointer transition-colors hover:bg-surface-elevated",
+                        isSelected && "bg-surface-elevated",
+                      )}
                     >
                       <td className="px-4 py-3 font-mono text-[11px] text-muted whitespace-nowrap">
                         {task.identifier}
                       </td>
                       <td className="px-4 py-3">
-                        <div className="font-medium text-ink">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedTaskId(task.id);
+                          }}
+                          className={cn(
+                            "text-left font-medium text-ink hover:text-accent",
+                            focusRing,
+                          )}
+                        >
                           {task.title}
-                        </div>
+                        </button>
                         <div className="mt-0.5 line-clamp-1 max-w-md text-[11px] text-muted">
                           {task.description}
                         </div>
@@ -444,8 +459,11 @@ export function TasksView({
             : null
         }
         members={members}
-        referenceDate={activeReferenceDate}
-        onClose={() => setSelectedTask(null)}
+        referenceDate={referenceDate}
+        userRole={userRole}
+        currentMemberId={currentMemberId}
+        isAuthenticated={isAuthenticated}
+        onClose={() => setSelectedTaskId(null)}
       />
     </div>
   );

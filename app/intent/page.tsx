@@ -1,14 +1,80 @@
 import type { Metadata } from "next";
 import { Suspense } from "react";
-import { IntentStaging } from "@/components/operations/intent-staging";
+import { IntentWorkbench } from "@/components/operations/intent-workbench";
+import { getCurrentUserContext } from "@/lib/data/auth";
+import { getWorkspaceData } from "@/lib/data/workspace";
+import { getWorkflowHistoryData } from "@/lib/data/workflows";
+import { interpretObjectiveWithGemini } from "@/lib/intent/gemini";
+import { planShortestValidWorkflow, type WorkflowPlan } from "@/lib/intent/planner";
+import { listActionRegistryMetadata } from "@/lib/intent/registry";
+import type { InterpretedIntent } from "@/lib/intent/schema";
+import { buildWorkspaceSnapshot } from "@/lib/intent/snapshot";
+import { getRequestTimeContext } from "@/lib/server-date";
 
 export const metadata: Metadata = {
   title: "Intent Command Center",
   description:
-    "Intent ingestion, normalization, and compilation staging for SpectoV SNH'26.",
+    "AI Intent interpretation, shortest-valid-workflow planning, confirmation, and verified execution for SpectoV SNH'26.",
 };
 
-export default function IntentPage() {
+async function IntentWorkbenchLoader({
+  searchParamsPromise,
+}: {
+  searchParamsPromise: Promise<{ objective?: string }>;
+}) {
+  const [resolvedParams, { referenceDate }, userContext, historyData] =
+    await Promise.all([
+      searchParamsPromise,
+      getRequestTimeContext(),
+      getCurrentUserContext(),
+      getWorkflowHistoryData(),
+    ]);
+
+  const queryObjective = resolvedParams.objective?.trim() ?? "";
+
+  let initialIntent: InterpretedIntent | null = null;
+  let initialPlan: WorkflowPlan | null = null;
+
+  if (queryObjective.length >= 3) {
+    const workspace = await getWorkspaceData();
+    if (!workspace.error) {
+      initialIntent = await interpretObjectiveWithGemini(queryObjective);
+      const snapshot = buildWorkspaceSnapshot({
+        projects: workspace.projects,
+        tasks: workspace.tasks,
+        members: workspace.members,
+        referenceDate,
+      });
+      initialPlan = planShortestValidWorkflow({
+        intent: initialIntent,
+        snapshot,
+        actorRole: userContext.role,
+        currentMemberId: userContext.profile?.teamMemberId ?? null,
+      });
+    }
+  }
+
+  return (
+    <IntentWorkbench
+      initialObjective={queryObjective}
+      initialIntent={initialIntent}
+      initialPlan={initialPlan}
+      actorRole={userContext.role}
+      isAuthenticated={userContext.isAuthenticated}
+      hasActiveProfile={Boolean(userContext.profile)}
+      actorEmail={userContext.user?.email ?? null}
+      initialGateStatus={historyData.gateStatus}
+      initialRuns={historyData.runs}
+      actionRegistry={listActionRegistryMetadata()}
+    />
+  );
+}
+
+export default function IntentPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ objective?: string }>;
+}) {
   return (
     <div className="flex flex-col gap-6 p-4 sm:p-6 lg:p-8">
       {/* Header */}
@@ -23,19 +89,19 @@ export default function IntentPage() {
         </div>
         <div className="flex items-center gap-2">
           <span className="rounded-[4px] border border-line bg-surface px-2.5 py-1 font-mono text-[11px] text-muted">
-            Status: Staging Mode
+            Phase 3 · Intent Engine
           </span>
         </div>
       </div>
 
       <Suspense
         fallback={
-          <div className="flex h-32 items-center justify-center rounded-[6px] border border-line bg-surface font-mono text-sm text-muted">
-            Loading command center...
+          <div className="flex h-40 items-center justify-center rounded-[6px] border border-line bg-surface font-mono text-sm text-muted">
+            Loading Intent Engine...
           </div>
         }
       >
-        <IntentStaging />
+        <IntentWorkbenchLoader searchParamsPromise={searchParams} />
       </Suspense>
     </div>
   );

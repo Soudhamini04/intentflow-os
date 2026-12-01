@@ -1,7 +1,4 @@
-"use client";
-
 import { Clock } from "lucide-react";
-import { useEffect, useState } from "react";
 import { Avatar } from "@/components/ui/avatar";
 import { formatRelativeTime } from "@/lib/date";
 import type { ActivityEvent, TeamMember } from "@/lib/types";
@@ -18,15 +15,6 @@ export function RecentActivity({
   nowTimestamp,
 }: RecentActivityProps) {
   const memberMap = new Map(members.map((m) => [m.id, m]));
-  const [clientNow, setClientNow] = useState<number | undefined>(nowTimestamp);
-
-  useEffect(() => {
-    if (!nowTimestamp) {
-      setClientNow(Date.now());
-    }
-  }, [nowTimestamp]);
-
-  const activeTimestamp = nowTimestamp ?? clientNow;
 
   return (
     <div className="rounded-[6px] border border-line bg-surface p-4 sm:p-5">
@@ -58,7 +46,7 @@ export function RecentActivity({
                   {event.summary}
                 </p>
                 <span className="font-mono text-[10px] text-muted">
-                  {formatRelativeTime(event.timestamp, activeTimestamp)}
+                  {formatRelativeTime(event.timestamp, nowTimestamp)}
                 </span>
               </div>
             </div>

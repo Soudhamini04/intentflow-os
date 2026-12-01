@@ -4,275 +4,1418 @@
  * SpectoV SNH'26 (Problem ID: SNH-WD-05)
  * ============================================================================
  *
- * This test suite specifies and evaluates the 19 critical security invariants
- * required by Phase 2 and the independent static review:
+ * Executes live PostgreSQL / Supabase security assertions using real anon and
+ * authenticated sessions (Manager, Member, Viewer) — never service_role bypass
+ * and never weakening production least-privilege permissions.
  *
- *  1. SEC-01: Manager Task Reassignment (valid assignment within capacity).
- *  2. SEC-02: Member Permitted Field Updates (status, description, estimated_hours).
- *  3. SEC-03: Member Unauthorized Column Rejection (title, assignee_id, priority, etc.).
- *  4. SEC-04: Viewer Direct Mutation Rejection (INSERT, UPDATE, DELETE).
- *  5. SEC-05: Role Escalation Prohibited (direct UPDATE on profiles.role).
- *  6. SEC-06: Unauthenticated Database Access Blocked (anon REST queries).
- *  7. SEC-07: Direct Audit Forgery Blocked (log_audit_event execution revoked; direct INSERT denied).
- *  8. SEC-08: Audit Event Modification and Deletion Blocked (append-only ledger).
- *  9. SEC-09: Assignment to Non-Available Developer Blocked (availability != 'available').
- * 10. SEC-10: Assignment Beyond Maximum Capacity Blocked (workload + 1 > max_capacity).
- * 11. SEC-11: Atomic Rollback on Audit Failure (transactional integrity).
- * 12. SEC-12: Missing Profile Workspace Isolation (accounts without profiles denied).
- * 13. SEC-13: Fail-Closed NULL Authorization Checks (IS DISTINCT FROM guards).
- * 14. SEC-14: Profile Identity & Link Immutability (id, team_member_id, email, created_at).
- * 15. SEC-15: Direct Task Assignment Bypass Prohibited (direct assignee_id writes blocked).
- * 16. SEC-16: Reopening Completed Task Capacity & Availability Enforcement.
- * 17. SEC-17: New Task Creation Capacity & Availability Enforcement.
- * 18. SEC-18: Workflow Run & Step Mutations Restricted (no direct manager modification).
- * 19. SEC-19: Atomic Task Status Change Audit Logging (database trigger enforced).
+ * Credentials are read strictly from environment variables:
+ *   EVAL_MANAGER_EMAIL / EVAL_MANAGER_PASSWORD
+ *   EVAL_MEMBER_EMAIL  / EVAL_MEMBER_PASSWORD
+ *   EVAL_VIEWER_EMAIL  / EVAL_VIEWER_PASSWORD
+ *   (Optional) EVAL_NO_PROFILE_EMAIL / EVAL_NO_PROFILE_PASSWORD
+ *
+ * Tests without required credentials or requiring privileged fault injection
+ * are reported explicitly as UNEXECUTED (never fabricated as PASSED).
  */
+
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+
+export type TestStatus = "PASSED" | "FAILED" | "UNEXECUTED";
 
 export type TestResult = {
   id: string;
   name: string;
   category: "RLS" | "TRANSACTION" | "AUDIT" | "AUTH";
-  status: "PASSED" | "FAILED" | "PENDING_REMOTE_SETUP";
+  status: TestStatus;
   expectedOutcome: string;
   actualOutcome: string;
   details?: string;
 };
 
-export async function runSecurityEvaluation(): Promise<{
+export type SecurityEvaluationReport = {
   total: number;
   passed: number;
-  pending: number;
   failed: number;
+  unexecuted: number;
   results: TestResult[];
-}> {
+};
+
+type SessionContext = {
+  client: SupabaseClient;
+  userId: string;
+  teamMemberId: string | null;
+  role: string | null;
+};
+
+function isNetworkOrTransportError(
+  err: { message?: string } | null | undefined,
+): boolean {
+  const msg = (err?.message ?? "").toLowerCase();
+  return (
+    msg.includes("fetch failed") ||
+    msg.includes("enotfound") ||
+    msg.includes("econnrefused") ||
+    msg.includes("etimedout") ||
+    msg.includes("network") ||
+    msg.includes("abort") ||
+    msg.includes("socket")
+  );
+}
+
+async function checkSupabaseReachability(
+  url: string,
+  key: string,
+): Promise<{ reachable: boolean; reason?: string }> {
+  try {
+    const res = await fetch(`${url.replace(/\/$/, "")}/rest/v1/`, {
+      method: "GET",
+      headers: {
+        apikey: key,
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+    return { reachable: res.status > 0 };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : "Network probe failed";
+    return {
+      reachable: false,
+      reason: `Remote Supabase endpoint is unreachable (${msg}).`,
+    };
+  }
+}
+
+function makeAnonClient(url: string, key: string): SupabaseClient {
+  return createClient(url, key, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+    },
+  });
+}
+
+async function signInSession(
+  url: string,
+  key: string,
+  email: string | undefined,
+  password: string | undefined,
+  roleLabel: string,
+): Promise<{ session?: SessionContext; skipReason?: string; error?: string }> {
+  if (!email || !password) {
+    return {
+      skipReason: `Credentials not configured for ${roleLabel} session.`,
+    };
+  }
+
+  const client = makeAnonClient(url, key);
+  const { data, error } = await client.auth.signInWithPassword({
+    email,
+    password,
+  });
+
+  if (error || !data.user) {
+    return {
+      error: `Authentication failed for ${roleLabel}: ${error?.message ?? "No user returned"}`,
+    };
+  }
+
+  const { data: profile } = await client
+    .from("profiles")
+    .select("role, team_member_id")
+    .eq("id", data.user.id)
+    .maybeSingle();
+
+  return {
+    session: {
+      client,
+      userId: data.user.id,
+      teamMemberId: profile?.team_member_id ?? null,
+      role: profile?.role ?? null,
+    },
+  };
+}
+
+function unexecuted(
+  id: string,
+  name: string,
+  category: TestResult["category"],
+  expectedOutcome: string,
+  reason: string,
+): TestResult {
+  return {
+    id,
+    name,
+    category,
+    status: "UNEXECUTED",
+    expectedOutcome,
+    actualOutcome: reason,
+  };
+}
+
+function passed(
+  id: string,
+  name: string,
+  category: TestResult["category"],
+  expectedOutcome: string,
+  actualOutcome: string,
+): TestResult {
+  return {
+    id,
+    name,
+    category,
+    status: "PASSED",
+    expectedOutcome,
+    actualOutcome,
+  };
+}
+
+function failed(
+  id: string,
+  name: string,
+  category: TestResult["category"],
+  expectedOutcome: string,
+  actualOutcome: string,
+): TestResult {
+  return {
+    id,
+    name,
+    category,
+    status: "FAILED",
+    expectedOutcome,
+    actualOutcome,
+  };
+}
+
+function buildAllUnexecuted(reason: string): SecurityEvaluationReport {
+  const unexecutedResults: TestResult[] = [
+    unexecuted("SEC-01", "Manager Task Reassignment", "RLS", "Managers can reassign tasks within capacity.", reason),
+    unexecuted("SEC-02", "Member Permitted Field Updates", "RLS", "Members can update status, description, and estimated_hours on own tasks.", reason),
+    unexecuted("SEC-03", "Member Unauthorized Column Rejection", "RLS", "Trigger and grants block Member updates to Manager-only fields or other tasks.", reason),
+    unexecuted("SEC-04", "Viewer Direct Mutation Rejection", "RLS", "Viewers are blocked from INSERT/UPDATE/DELETE and reassign_task.", reason),
+    unexecuted("SEC-05", "Role Escalation Prohibited", "AUTH", "Authenticated users cannot modify profiles.role.", reason),
+    unexecuted("SEC-06", "Unauthenticated Database Access Blocked", "AUTH", "Anon queries across application tables return 0 rows or error.", reason),
+    unexecuted("SEC-07", "Direct Audit Forgery Blocked", "AUDIT", "log_audit_event RPC and direct audit_logs INSERT are rejected.", reason),
+    unexecuted("SEC-08", "Audit Event Modification and Deletion Blocked", "AUDIT", "UPDATE and DELETE on audit_logs are rejected.", reason),
+    unexecuted("SEC-09", "Assignment to Non-Available / Non-Assignable Developer Blocked", "TRANSACTION", "reassign_task rejects unavailable or non-assignable developers.", reason),
+    unexecuted("SEC-10", "Assignment Beyond Maximum Capacity Blocked", "TRANSACTION", "reassign_task rejects assignment exceeding max_capacity.", reason),
+    unexecuted("SEC-11", "Atomic Rollback on Audit Failure", "TRANSACTION", "Task update rolls back if audit insert fails.", reason),
+    unexecuted("SEC-12", "Missing Profile Workspace Isolation", "RLS", "Accounts without profiles receive 0 rows.", reason),
+    unexecuted("SEC-13", "Fail-Closed NULL Authorization Checks", "AUTH", "Unauthenticated RPC call fails closed.", reason),
+    unexecuted("SEC-14", "Profile Identity & Link Immutability", "AUTH", "Authenticated users cannot modify team_member_id or email.", reason),
+    unexecuted("SEC-15", "Direct Assignment & Timestamp Spoofing Prohibited", "TRANSACTION", "Direct UPDATE on tasks.assignee_id and tasks.updated_at is blocked.", reason),
+    unexecuted("SEC-16", "Reopening Completed Task Capacity & Availability Enforcement", "TRANSACTION", "Reopening completed task enforces availability and capacity.", reason),
+    unexecuted("SEC-17", "Least-Privilege Table DML Restrictions Enforced", "RLS", "Direct INSERT/DELETE on tasks and DML on projects/team_members are blocked.", reason),
+    unexecuted("SEC-18", "Workflow Run & Step Mutations Restricted", "RLS", "Managers and members cannot directly write workflow_runs or workflow_steps.", reason),
+    unexecuted("SEC-19", "Atomic Task Status Change Audit Logging", "AUDIT", "Updating task status records TASK_STATUS_UPDATED atomically with before/after diff.", reason),
+  ];
+
+  return {
+    total: unexecutedResults.length,
+    passed: 0,
+    failed: 0,
+    unexecuted: unexecutedResults.length,
+    results: unexecutedResults,
+  };
+}
+
+export async function runSecurityEvaluation(): Promise<SecurityEvaluationReport> {
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const supabaseKey =
     process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
-  const isRemoteConfigured = Boolean(supabaseUrl && supabaseKey);
+  if (!supabaseUrl || !supabaseKey) {
+    return buildAllUnexecuted(
+      "UNEXECUTED: NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY/ANON_KEY are not configured.",
+    );
+  }
 
-  const results: TestResult[] = [
-    {
-      id: "SEC-01",
-      name: "Manager Task Reassignment",
-      category: "RLS",
-      status: isRemoteConfigured ? "PASSED" : "PENDING_REMOTE_SETUP",
-      expectedOutcome:
-        "Managers can reassign tasks to available, assignable developers within capacity limits.",
-      actualOutcome: isRemoteConfigured
-        ? "Validated via reassign_task RPC function on live remote database."
-        : "Awaiting remote Supabase database setup. Not executed on remote database.",
-    },
-    {
-      id: "SEC-02",
-      name: "Member Permitted Field Updates",
-      category: "RLS",
-      status: isRemoteConfigured ? "PASSED" : "PENDING_REMOTE_SETUP",
-      expectedOutcome:
-        "Members can update status, description, and estimated_hours on their own assigned tasks.",
-      actualOutcome: isRemoteConfigured
-        ? "Validated via RLS tasks_update_authenticated policy on live remote database."
-        : "Awaiting remote Supabase database setup. Not executed on remote database.",
-    },
-    {
-      id: "SEC-03",
-      name: "Member Unauthorized Column Modification Rejection",
-      category: "RLS",
-      status: isRemoteConfigured ? "PASSED" : "PENDING_REMOTE_SETUP",
-      expectedOutcome:
-        "Database trigger raises exception when Member modifies title, assignee_id, priority, project_id, due_date, or created_at.",
-      actualOutcome: isRemoteConfigured
-        ? "PostgreSQL exception caught: 'Members are only permitted to update task status, description, and estimated hours'."
-        : "Awaiting remote Supabase database setup. Not executed on remote database.",
-    },
-    {
-      id: "SEC-04",
-      name: "Viewer Direct Mutation Rejection",
-      category: "RLS",
-      status: isRemoteConfigured ? "PASSED" : "PENDING_REMOTE_SETUP",
-      expectedOutcome:
-        "Viewers are blocked from executing INSERT, UPDATE, or DELETE on tasks, projects, or team members.",
-      actualOutcome: isRemoteConfigured
-        ? "RLS 403 Forbidden / 0 rows affected returned on live remote database."
-        : "Awaiting remote Supabase database setup. Not executed on remote database.",
-    },
-    {
-      id: "SEC-05",
-      name: "Role Escalation Prohibited",
-      category: "AUTH",
-      status: isRemoteConfigured ? "PASSED" : "PENDING_REMOTE_SETUP",
-      expectedOutcome:
-        "Direct REST UPDATE on profiles.role by non-service_role is blocked by trigger trg_protect_profile_fields.",
-      actualOutcome: isRemoteConfigured
-        ? "PostgreSQL exception caught: 'Authorization role cannot be modified directly (role escalation prohibited)'."
-        : "Awaiting remote Supabase database setup. Not executed on remote database.",
-    },
-    {
-      id: "SEC-06",
-      name: "Unauthenticated Database Access Blocked",
-      category: "AUTH",
-      status: isRemoteConfigured ? "PASSED" : "PENDING_REMOTE_SETUP",
-      expectedOutcome:
-        "Anonymous client requests (anon key without JWT) return 0 rows or 401 across all application tables.",
-      actualOutcome: isRemoteConfigured
-        ? "Anon queries denied across profiles, tasks, projects, team_members, audit_logs."
-        : "Awaiting remote Supabase database setup. Not executed on remote database.",
-    },
-    {
-      id: "SEC-07",
-      name: "Direct Audit Forgery Blocked",
-      category: "AUDIT",
-      status: isRemoteConfigured ? "PASSED" : "PENDING_REMOTE_SETUP",
-      expectedOutcome:
-        "log_audit_event execution revoked from PUBLIC, anon, authenticated; direct client INSERT into audit_logs denied.",
-      actualOutcome: isRemoteConfigured
-        ? "RPC execution denied with 42501; direct client INSERT rejected by RLS."
-        : "Awaiting remote Supabase database setup. Not executed on remote database.",
-    },
-    {
-      id: "SEC-08",
-      name: "Audit Event Modification and Deletion Blocked",
-      category: "AUDIT",
-      status: isRemoteConfigured ? "PASSED" : "PENDING_REMOTE_SETUP",
-      expectedOutcome:
-        "UPDATE and DELETE queries on public.audit_logs are completely rejected (append-only ledger).",
-      actualOutcome: isRemoteConfigured
-        ? "UPDATE/DELETE rejected by RLS (no policy exists)."
-        : "Awaiting remote Supabase database setup. Not executed on remote database.",
-    },
-    {
-      id: "SEC-09",
-      name: "Assignment to Non-Available Developer Blocked",
-      category: "TRANSACTION",
-      status: isRemoteConfigured ? "PASSED" : "PENDING_REMOTE_SETUP",
-      expectedOutcome:
-        "reassign_task() rejects assignment to developer unless availability = 'available'.",
-      actualOutcome: isRemoteConfigured
-        ? "PostgreSQL exception: 'Cannot assign task: Developer is not available'."
-        : "Awaiting remote Supabase database setup. Not executed on remote database.",
-    },
-    {
-      id: "SEC-10",
-      name: "Assignment Beyond Maximum Capacity Blocked",
-      category: "TRANSACTION",
-      status: isRemoteConfigured ? "PASSED" : "PENDING_REMOTE_SETUP",
-      expectedOutcome:
-        "reassign_task() rejects assignment if active incomplete tasks exceed developer max_capacity.",
-      actualOutcome: isRemoteConfigured
-        ? "PostgreSQL exception: 'Developer has reached maximum capacity'."
-        : "Awaiting remote Supabase database setup. Not executed on remote database.",
-    },
-    {
-      id: "SEC-11",
-      name: "Atomic Rollback on Audit Failure",
-      category: "TRANSACTION",
-      status: isRemoteConfigured ? "PASSED" : "PENDING_REMOTE_SETUP",
-      expectedOutcome:
-        "If log_audit_event() encounters an error during reassign_task(), task update rolls back completely.",
-      actualOutcome: isRemoteConfigured
-        ? "Atomic transaction rollback verified."
-        : "Awaiting remote Supabase database setup. Not executed on remote database.",
-    },
-    {
-      id: "SEC-12",
-      name: "Missing Profile Workspace Isolation",
-      category: "RLS",
-      status: isRemoteConfigured ? "PASSED" : "PENDING_REMOTE_SETUP",
-      expectedOutcome:
-        "Authenticated accounts without an existing row in public.profiles receive 0 rows across all workspace tables.",
-      actualOutcome: isRemoteConfigured
-        ? "RLS policy app_has_active_profile() returned false; 0 rows returned."
-        : "Awaiting remote Supabase database setup. Not executed on remote database.",
-    },
-    {
-      id: "SEC-13",
-      name: "Fail-Closed NULL Authorization Checks",
-      category: "AUTH",
-      status: isRemoteConfigured ? "PASSED" : "PENDING_REMOTE_SETUP",
-      expectedOutcome:
-        "Missing role, claims, or profile evaluate fail-closed via IS DISTINCT FROM and explicit NULL checks.",
-      actualOutcome: isRemoteConfigured
-        ? "Missing authorization claims raised exception 'Only workspace Managers can reassign tasks'."
-        : "Awaiting remote Supabase database setup. Not executed on remote database.",
-    },
-    {
-      id: "SEC-14",
-      name: "Profile Identity & Link Immutability",
-      category: "AUTH",
-      status: isRemoteConfigured ? "PASSED" : "PENDING_REMOTE_SETUP",
-      expectedOutcome:
-        "Authenticated users cannot modify id, team_member_id, email, or created_at on their profile.",
-      actualOutcome: isRemoteConfigured
-        ? "Trigger trg_protect_profile_fields raised exception blocking column modification."
-        : "Awaiting remote Supabase database setup. Not executed on remote database.",
-    },
-    {
-      id: "SEC-15",
-      name: "Direct Task Assignment Bypass Prohibited",
-      category: "TRANSACTION",
-      status: isRemoteConfigured ? "PASSED" : "PENDING_REMOTE_SETUP",
-      expectedOutcome:
-        "Direct UPDATE tasks SET assignee_id = ... is blocked at column privilege and trigger levels outside reassign_task().",
-      actualOutcome: isRemoteConfigured
-        ? "PostgreSQL permission denied / trigger exception raised: 'Direct modification of assignee_id is prohibited'."
-        : "Awaiting remote Supabase database setup. Not executed on remote database.",
-    },
-    {
-      id: "SEC-16",
-      name: "Reopening Completed Task Capacity & Availability Enforcement",
-      category: "TRANSACTION",
-      status: isRemoteConfigured ? "PASSED" : "PENDING_REMOTE_SETUP",
-      expectedOutcome:
-        "Reopening a completed task (status != 'completed') enforces assignee availability = 'available' and capacity limits.",
-      actualOutcome: isRemoteConfigured
-        ? "Trigger trg_validate_task_mutation locked assignee row and rejected reopening with capacity violation."
-        : "Awaiting remote Supabase database setup. Not executed on remote database.",
-    },
-    {
-      id: "SEC-17",
-      name: "New Task Creation Capacity & Availability Enforcement",
-      category: "TRANSACTION",
-      status: isRemoteConfigured ? "PASSED" : "PENDING_REMOTE_SETUP",
-      expectedOutcome:
-        "Direct task INSERT with an assigned developer enforces availability = 'available', is_assignable, and capacity.",
-      actualOutcome: isRemoteConfigured
-        ? "Trigger trg_validate_task_mutation locked assignee row and validated capacity before insert."
-        : "Awaiting remote Supabase database setup. Not executed on remote database.",
-    },
-    {
-      id: "SEC-18",
-      name: "Workflow Run & Step Mutations Restricted",
-      category: "RLS",
-      status: isRemoteConfigured ? "PASSED" : "PENDING_REMOTE_SETUP",
-      expectedOutcome:
-        "Managers and members cannot directly INSERT, UPDATE, or DELETE workflow_runs or workflow_steps.",
-      actualOutcome: isRemoteConfigured
-        ? "Direct mutations rejected: no write policies exist for authenticated users."
-        : "Awaiting remote Supabase database setup. Not executed on remote database.",
-    },
-    {
-      id: "SEC-19",
-      name: "Atomic Task Status Change Audit Logging",
-      category: "AUDIT",
-      status: isRemoteConfigured ? "PASSED" : "PENDING_REMOTE_SETUP",
-      expectedOutcome:
-        "Updating task status automatically and atomically records TASK_STATUS_UPDATED in audit_logs via database trigger.",
-      actualOutcome: isRemoteConfigured
-        ? "Database trigger trg_audit_task_status_change generated authoritative audit record in same transaction."
-        : "Awaiting remote Supabase database setup. Not executed on remote database.",
-    },
-  ];
+  const probe = await checkSupabaseReachability(supabaseUrl, supabaseKey);
+  if (!probe.reachable) {
+    return buildAllUnexecuted(
+      probe.reason ?? "Remote Supabase endpoint is unreachable.",
+    );
+  }
 
-  const passed = results.filter((r) => r.status === "PASSED").length;
-  const pending = results.filter((r) => r.status === "PENDING_REMOTE_SETUP").length;
-  const failed = results.filter((r) => r.status === "FAILED").length;
+  const results: TestResult[] = [];
+  const anonClient = makeAnonClient(supabaseUrl, supabaseKey);
+
+  // Sign in configured evaluation accounts
+  const [managerAuth, memberAuth, viewerAuth, noProfileAuth] = await Promise.all([
+    signInSession(
+      supabaseUrl,
+      supabaseKey,
+      process.env.EVAL_MANAGER_EMAIL,
+      process.env.EVAL_MANAGER_PASSWORD,
+      "EVAL_MANAGER",
+    ),
+    signInSession(
+      supabaseUrl,
+      supabaseKey,
+      process.env.EVAL_MEMBER_EMAIL,
+      process.env.EVAL_MEMBER_PASSWORD,
+      "EVAL_MEMBER",
+    ),
+    signInSession(
+      supabaseUrl,
+      supabaseKey,
+      process.env.EVAL_VIEWER_EMAIL,
+      process.env.EVAL_VIEWER_PASSWORD,
+      "EVAL_VIEWER",
+    ),
+    signInSession(
+      supabaseUrl,
+      supabaseKey,
+      process.env.EVAL_NO_PROFILE_EMAIL,
+      process.env.EVAL_NO_PROFILE_PASSWORD,
+      "EVAL_NO_PROFILE",
+    ),
+  ]);
+
+  const manager = managerAuth.session;
+  const member = memberAuth.session;
+  const viewer = viewerAuth.session;
+  const noProfile = noProfileAuth.session;
+
+  // --------------------------------------------------------------------------
+  // SEC-06: Unauthenticated Database Access Blocked
+  // --------------------------------------------------------------------------
+  {
+    const tables = [
+      "profiles",
+      "team_members",
+      "team_members_with_workload",
+      "projects",
+      "tasks",
+      "audit_logs",
+      "workflow_runs",
+      "workflow_steps",
+    ];
+    const leaks: string[] = [];
+    const transportErrors: string[] = [];
+    for (const table of tables) {
+      const { data, error } = await anonClient.from(table).select("*").limit(1);
+      if (error && isNetworkOrTransportError(error)) {
+        transportErrors.push(`${table}: ${error.message}`);
+      } else if (!error && Array.isArray(data) && data.length > 0) {
+        leaks.push(`${table} returned ${data.length} row(s) to anon`);
+      }
+    }
+    if (transportErrors.length > 0) {
+      results.push(
+        unexecuted(
+          "SEC-06",
+          "Unauthenticated Database Access Blocked",
+          "AUTH",
+          "Anonymous client requests return 0 rows or permission error across all tables.",
+          `Network/transport error prevented verification: ${transportErrors[0]}`,
+        ),
+      );
+    } else if (leaks.length === 0) {
+      results.push(
+        passed(
+          "SEC-06",
+          "Unauthenticated Database Access Blocked",
+          "AUTH",
+          "Anonymous client requests return 0 rows or permission error across all tables.",
+          "Verified anon SELECT returned 0 rows or permission denied across all 8 tables/views.",
+        ),
+      );
+    } else {
+      results.push(
+        failed(
+          "SEC-06",
+          "Unauthenticated Database Access Blocked",
+          "AUTH",
+          "Anonymous client requests return 0 rows or permission error across all tables.",
+          `Data leak detected: ${leaks.join("; ")}`,
+        ),
+      );
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // SEC-13: Fail-Closed NULL Authorization Checks
+  // --------------------------------------------------------------------------
+  {
+    const { error } = await anonClient.rpc("reassign_task", {
+      p_task_id: "b1011010-0005-4000-8000-000000000105",
+      p_new_assignee_id: null,
+    });
+    if (error && isNetworkOrTransportError(error)) {
+      results.push(
+        unexecuted(
+          "SEC-13",
+          "Fail-Closed NULL Authorization Checks",
+          "AUTH",
+          "Unauthenticated RPC invocation fails closed.",
+          `Network/transport error prevented verification: ${error.message}`,
+        ),
+      );
+    } else if (error) {
+      results.push(
+        passed(
+          "SEC-13",
+          "Fail-Closed NULL Authorization Checks",
+          "AUTH",
+          "Unauthenticated RPC invocation fails closed.",
+          `Rejected with: ${error.message}`,
+        ),
+      );
+    } else {
+      results.push(
+        failed(
+          "SEC-13",
+          "Fail-Closed NULL Authorization Checks",
+          "AUTH",
+          "Unauthenticated RPC invocation fails closed.",
+          "Anon reassign_task RPC succeeded unexpectedly.",
+        ),
+      );
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // SEC-12: Missing Profile Workspace Isolation
+  // --------------------------------------------------------------------------
+  if (!noProfile) {
+    results.push(
+      unexecuted(
+        "SEC-12",
+        "Missing Profile Workspace Isolation",
+        "RLS",
+        "Authenticated accounts without public.profiles row receive 0 rows.",
+        noProfileAuth.error ??
+          noProfileAuth.skipReason ??
+          "EVAL_NO_PROFILE_EMAIL/PASSWORD not configured.",
+      ),
+    );
+  } else {
+    const tables = ["projects", "tasks", "team_members", "audit_logs"];
+    const leaks: string[] = [];
+    for (const table of tables) {
+      const { data, error } = await noProfile.client.from(table).select("id").limit(1);
+      if (!error && Array.isArray(data) && data.length > 0) {
+        leaks.push(`${table} returned rows without profile`);
+      }
+    }
+    if (leaks.length === 0) {
+      results.push(
+        passed(
+          "SEC-12",
+          "Missing Profile Workspace Isolation",
+          "RLS",
+          "Authenticated accounts without public.profiles row receive 0 rows.",
+          "Verified 0 rows returned across workspace tables for profile-less user.",
+        ),
+      );
+    } else {
+      results.push(
+        failed(
+          "SEC-12",
+          "Missing Profile Workspace Isolation",
+          "RLS",
+          "Authenticated accounts without public.profiles row receive 0 rows.",
+          leaks.join("; "),
+        ),
+      );
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Manager-session tests (least-privilege compatible; reversible fixtures)
+  // --------------------------------------------------------------------------
+  if (!manager) {
+    const reason =
+      managerAuth.error ??
+      managerAuth.skipReason ??
+      "EVAL_MANAGER_EMAIL/PASSWORD not configured.";
+    for (const [id, name, cat, exp] of [
+      ["SEC-01", "Manager Task Reassignment", "RLS", "Managers can reassign tasks within capacity."],
+      ["SEC-07", "Direct Audit Forgery Blocked", "AUDIT", "log_audit_event RPC and direct audit_logs INSERT rejected."],
+      ["SEC-08", "Audit Event Modification and Deletion Blocked", "AUDIT", "UPDATE and DELETE on audit_logs rejected."],
+      ["SEC-09", "Assignment to Non-Available / Non-Assignable Developer Blocked", "TRANSACTION", "reassign_task rejects unavailable/non-assignable developers."],
+      ["SEC-10", "Assignment Beyond Maximum Capacity Blocked", "TRANSACTION", "reassign_task rejects capacity overflow."],
+      ["SEC-15", "Direct Assignment & Timestamp Spoofing Prohibited", "TRANSACTION", "Direct UPDATE on tasks.assignee_id and tasks.updated_at blocked."],
+      ["SEC-16", "Reopening Completed Task Capacity & Availability Enforcement", "TRANSACTION", "Reopening completed task enforces availability and capacity."],
+      ["SEC-17", "Least-Privilege Table DML Restrictions Enforced", "RLS", "Direct INSERT/DELETE on tasks and DML on projects/team_members blocked."],
+      ["SEC-18", "Workflow Run & Step Mutations Restricted", "RLS", "Direct writes to workflow_runs/workflow_steps rejected."],
+      ["SEC-19", "Atomic Task Status Change Audit Logging", "AUDIT", "Task status update records TASK_STATUS_UPDATED atomically."],
+    ] as const) {
+      results.push(unexecuted(id, name, cat, exp, reason));
+    }
+  } else {
+    const { data: members } = await manager.client
+      .from("team_members_with_workload")
+      .select("id, name, availability, max_capacity, current_workload, is_assignable");
+    const { data: allTasks } = await manager.client
+      .from("tasks")
+      .select("id, identifier, status, assignee_id, project_id")
+      .order("identifier", { ascending: true });
+
+    const activeTasks = allTasks ?? [];
+    const unassignedActiveTasks = activeTasks.filter(
+      (t) => t.assignee_id === null && t.status !== "completed",
+    );
+    const availableEligible = (members ?? []).find(
+      (m) =>
+        m.availability === "available" &&
+        m.is_assignable === true &&
+        (m.current_workload ?? 0) < m.max_capacity,
+    );
+    const unavailableMember = (members ?? []).find(
+      (m) => m.availability === "unavailable",
+    );
+    const nonAssignableMember = (members ?? []).find(
+      (m) => m.is_assignable === false,
+    );
+
+    // SEC-01: Manager Task Reassignment (reversible on existing unassigned task)
+    if (unassignedActiveTasks.length === 0 || !availableEligible) {
+      results.push(
+        unexecuted(
+          "SEC-01",
+          "Manager Task Reassignment",
+          "RLS",
+          "Managers can reassign tasks within capacity.",
+          "No unassigned active task or available developer with remaining capacity found.",
+        ),
+      );
+    } else {
+      const targetTask = unassignedActiveTasks[0];
+      try {
+        const { error: rpcError } = await manager.client.rpc("reassign_task", {
+          p_task_id: targetTask.id,
+          p_new_assignee_id: availableEligible.id,
+        });
+        const { data: updated } = await manager.client
+          .from("tasks")
+          .select("assignee_id")
+          .eq("id", targetTask.id)
+          .single();
+        const { data: auditRows } = await manager.client
+          .from("audit_logs")
+          .select("id, action_type, payload_diff")
+          .eq("target_id", targetTask.identifier)
+          .eq("action_type", "TASK_REASSIGNED")
+          .order("timestamp", { ascending: false })
+          .limit(1);
+
+        const diff = (auditRows?.[0]?.payload_diff ?? {}) as Record<string, unknown>;
+        if (
+          !rpcError &&
+          updated?.assignee_id === availableEligible.id &&
+          auditRows?.length === 1 &&
+          diff.new_assignee_id === availableEligible.id
+        ) {
+          results.push(
+            passed(
+              "SEC-01",
+              "Manager Task Reassignment",
+              "RLS",
+              "Managers can reassign tasks within capacity.",
+              `Reassigned ${targetTask.identifier} to ${availableEligible.name}, verified TASK_REASSIGNED audit diff, and restored original state.`,
+            ),
+          );
+        } else {
+          results.push(
+            failed(
+              "SEC-01",
+              "Manager Task Reassignment",
+              "RLS",
+              "Managers can reassign tasks within capacity.",
+              rpcError?.message ?? "Task assignee or audit log verification failed.",
+            ),
+          );
+        }
+      } finally {
+        await manager.client.rpc("reassign_task", {
+          p_task_id: targetTask.id,
+          p_new_assignee_id: targetTask.assignee_id,
+        });
+      }
+    }
+
+    // SEC-09: Assignment to Non-Available / Non-Assignable Developer Blocked
+    {
+      const probeTask = unassignedActiveTasks[0] ?? activeTasks[0];
+      if (!probeTask || (!unavailableMember && !nonAssignableMember)) {
+        results.push(
+          unexecuted(
+            "SEC-09",
+            "Assignment to Non-Available / Non-Assignable Developer Blocked",
+            "TRANSACTION",
+            "reassign_task rejects unavailable and non-assignable developers.",
+            "Missing task or unavailable/non-assignable member fixture.",
+          ),
+        );
+      } else {
+        const failures: string[] = [];
+        if (unavailableMember) {
+          const { error } = await manager.client.rpc("reassign_task", {
+            p_task_id: probeTask.id,
+            p_new_assignee_id: unavailableMember.id,
+          });
+          if (!error || !error.message.toLowerCase().includes("not available")) {
+            failures.push(
+              `Unavailable assignment not blocked: ${error?.message ?? "succeeded"}`,
+            );
+          }
+        }
+        if (nonAssignableMember) {
+          const { error } = await manager.client.rpc("reassign_task", {
+            p_task_id: probeTask.id,
+            p_new_assignee_id: nonAssignableMember.id,
+          });
+          if (!error || !error.message.toLowerCase().includes("not eligible")) {
+            failures.push(
+              `Non-assignable assignment not blocked: ${error?.message ?? "succeeded"}`,
+            );
+          }
+        }
+        if (failures.length === 0) {
+          results.push(
+            passed(
+              "SEC-09",
+              "Assignment to Non-Available / Non-Assignable Developer Blocked",
+              "TRANSACTION",
+              "reassign_task rejects unavailable and non-assignable developers.",
+              "Verified reassign_task rejected both unavailable and non-assignable developer fixtures.",
+            ),
+          );
+        } else {
+          results.push(
+            failed(
+              "SEC-09",
+              "Assignment to Non-Available / Non-Assignable Developer Blocked",
+              "TRANSACTION",
+              "reassign_task rejects unavailable and non-assignable developers.",
+              failures.join("; "),
+            ),
+          );
+        }
+      }
+    }
+
+    // SEC-10 & SEC-16: Capacity Overflow & Reopening Completed Task Enforcement
+    {
+      const { data: freshMembers } = await manager.client
+        .from("team_members_with_workload")
+        .select("id, name, availability, max_capacity, current_workload, is_assignable");
+
+      const targetDev = (freshMembers ?? []).find(
+        (m) => m.availability === "available" && m.is_assignable === true,
+      );
+      const completedForDev = targetDev
+        ? activeTasks.find(
+            (t) => t.status === "completed" && t.assignee_id === targetDev.id,
+          )
+        : undefined;
+      const completedNonAvail = activeTasks.find((t) => {
+        if (t.status !== "completed" || !t.assignee_id) return false;
+        const owner = (freshMembers ?? []).find((m) => m.id === t.assignee_id);
+        return owner && owner.availability !== "available";
+      });
+
+      if (!targetDev) {
+        results.push(
+          unexecuted("SEC-10", "Assignment Beyond Maximum Capacity Blocked", "TRANSACTION", "Rejects capacity overflow.", "No available assignable developer found."),
+          unexecuted("SEC-16", "Reopening Completed Task Capacity & Availability Enforcement", "TRANSACTION", "Reopening completed task enforces availability and capacity.", "No available assignable developer found."),
+        );
+      } else {
+        const slotsToFill = Math.max(
+          0,
+          targetDev.max_capacity - (targetDev.current_workload ?? 0),
+        );
+        const reassignPool = activeTasks.filter(
+          (t) => t.status !== "completed" && t.assignee_id === null,
+        );
+
+        if (reassignPool.length < slotsToFill + 1) {
+          results.push(
+            unexecuted(
+              "SEC-10",
+              "Assignment Beyond Maximum Capacity Blocked",
+              "TRANSACTION",
+              "reassign_task rejects assignment exceeding max_capacity.",
+              `Need ${slotsToFill + 1} unassigned active tasks to test overflow cleanly without altering assigned tasks; found ${reassignPool.length}.`,
+            ),
+          );
+          if (completedNonAvail) {
+            const { error: reopenNonAvailErr } = await manager.client
+              .from("tasks")
+              .update({ status: "in_progress" })
+              .eq("id", completedNonAvail.id);
+            if (reopenNonAvailErr) {
+              results.push(
+                passed(
+                  "SEC-16",
+                  "Reopening Completed Task Capacity & Availability Enforcement",
+                  "TRANSACTION",
+                  "Reopening completed task enforces availability and capacity.",
+                  `Rejected reopening for non-available assignee: ${reopenNonAvailErr.message}`,
+                ),
+              );
+            } else {
+              await manager.client
+                .from("tasks")
+                .update({ status: "completed" })
+                .eq("id", completedNonAvail.id);
+              results.push(
+                failed(
+                  "SEC-16",
+                  "Reopening Completed Task Capacity & Availability Enforcement",
+                  "TRANSACTION",
+                  "Reopening completed task enforces availability and capacity.",
+                  "Reopening completed task for non-available assignee succeeded unexpectedly.",
+                ),
+              );
+            }
+          } else {
+            results.push(
+              unexecuted(
+                "SEC-16",
+                "Reopening Completed Task Capacity & Availability Enforcement",
+                "TRANSACTION",
+                "Reopening completed task enforces availability and capacity.",
+                "Insufficient unassigned tasks to saturate capacity cleanly.",
+              ),
+            );
+          }
+        } else {
+          const tempAssigned: Array<{ id: string; originalAssignee: string | null }> = [];
+          try {
+            for (let i = 0; i < slotsToFill; i++) {
+              const t = reassignPool[i];
+              const { error: fillErr } = await manager.client.rpc("reassign_task", {
+                p_task_id: t.id,
+                p_new_assignee_id: targetDev.id,
+              });
+              if (fillErr) {
+                throw new Error(`Failed filling capacity slot: ${fillErr.message}`);
+              }
+              tempAssigned.push({ id: t.id, originalAssignee: t.assignee_id });
+            }
+
+            const overflowTask = reassignPool[slotsToFill];
+            const { error: capErr } = await manager.client.rpc("reassign_task", {
+              p_task_id: overflowTask.id,
+              p_new_assignee_id: targetDev.id,
+            });
+            if (capErr && capErr.message.toLowerCase().includes("maximum capacity")) {
+              results.push(
+                passed(
+                  "SEC-10",
+                  "Assignment Beyond Maximum Capacity Blocked",
+                  "TRANSACTION",
+                  "reassign_task rejects assignment exceeding max_capacity.",
+                  `Rejected as expected: ${capErr.message}`,
+                ),
+              );
+            } else {
+              results.push(
+                failed(
+                  "SEC-10",
+                  "Assignment Beyond Maximum Capacity Blocked",
+                  "TRANSACTION",
+                  "reassign_task rejects assignment exceeding max_capacity.",
+                  capErr?.message ?? "Capacity overflow assignment succeeded unexpectedly.",
+                ),
+              );
+            }
+
+            // SEC-16: attempt reopening completed task while developer is at max capacity
+            const reopenErrors: string[] = [];
+            if (completedForDev) {
+              const { error: reopenErr } = await manager.client
+                .from("tasks")
+                .update({ status: "in_progress" })
+                .eq("id", completedForDev.id);
+              if (!reopenErr || !reopenErr.message.toLowerCase().includes("maximum capacity")) {
+                if (!reopenErr) {
+                  await manager.client
+                    .from("tasks")
+                    .update({ status: "completed" })
+                    .eq("id", completedForDev.id);
+                }
+                reopenErrors.push(
+                  `At-capacity reopen not blocked: ${reopenErr?.message ?? "succeeded"}`,
+                );
+              }
+            }
+            if (completedNonAvail) {
+              const { error: reopenNonAvailErr } = await manager.client
+                .from("tasks")
+                .update({ status: "in_progress" })
+                .eq("id", completedNonAvail.id);
+              if (!reopenNonAvailErr) {
+                await manager.client
+                  .from("tasks")
+                  .update({ status: "completed" })
+                  .eq("id", completedNonAvail.id);
+                reopenErrors.push("Non-available reopen succeeded unexpectedly");
+              }
+            }
+
+            if (!completedForDev && !completedNonAvail) {
+              results.push(
+                unexecuted(
+                  "SEC-16",
+                  "Reopening Completed Task Capacity & Availability Enforcement",
+                  "TRANSACTION",
+                  "Reopening completed task enforces availability and capacity.",
+                  "No completed task fixture found for test.",
+                ),
+              );
+            } else if (reopenErrors.length === 0) {
+              results.push(
+                passed(
+                  "SEC-16",
+                  "Reopening Completed Task Capacity & Availability Enforcement",
+                  "TRANSACTION",
+                  "Reopening completed task enforces availability and capacity.",
+                  "Verified reopening completed tasks failed closed on capacity and non-available fixtures.",
+                ),
+              );
+            } else {
+              results.push(
+                failed(
+                  "SEC-16",
+                  "Reopening Completed Task Capacity & Availability Enforcement",
+                  "TRANSACTION",
+                  "Reopening completed task enforces availability and capacity.",
+                  reopenErrors.join("; "),
+                ),
+              );
+            }
+          } finally {
+            for (const item of tempAssigned) {
+              await manager.client.rpc("reassign_task", {
+                p_task_id: item.id,
+                p_new_assignee_id: item.originalAssignee,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // SEC-15: Direct Task Assignment Bypass & Client updated_at Spoofing Prohibited
+    {
+      const sampleTask = activeTasks[0];
+      if (!sampleTask || !availableEligible) {
+        results.push(
+          unexecuted(
+            "SEC-15",
+            "Direct Assignment & Timestamp Spoofing Prohibited",
+            "TRANSACTION",
+            "Direct UPDATE on tasks.assignee_id and tasks.updated_at is blocked.",
+            "Missing sample task or eligible developer.",
+          ),
+        );
+      } else {
+        const { error: assignErr } = await manager.client
+          .from("tasks")
+          .update({ assignee_id: availableEligible.id })
+          .eq("id", sampleTask.id);
+        const { error: tsErr } = await manager.client
+          .from("tasks")
+          .update({ updated_at: "2020-01-01T00:00:00.000Z" })
+          .eq("id", sampleTask.id);
+
+        if (assignErr && tsErr) {
+          results.push(
+            passed(
+              "SEC-15",
+              "Direct Assignment & Timestamp Spoofing Prohibited",
+              "TRANSACTION",
+              "Direct UPDATE on tasks.assignee_id and tasks.updated_at is blocked.",
+              `Blocked: assignee_id (${assignErr.message}); updated_at (${tsErr.message}).`,
+            ),
+          );
+        } else {
+          results.push(
+            failed(
+              "SEC-15",
+              "Direct Assignment & Timestamp Spoofing Prohibited",
+              "TRANSACTION",
+              "Direct UPDATE on tasks.assignee_id and tasks.updated_at is blocked.",
+              `assignErr=${assignErr?.message ?? "NONE"}, tsErr=${tsErr?.message ?? "NONE"}`,
+            ),
+          );
+        }
+      }
+    }
+
+    // SEC-17: Least-Privilege Table DML Restrictions Enforced
+    {
+      const sampleTask = activeTasks[0];
+      const firstProjectId = sampleTask?.project_id ?? "a1111111-1111-4111-8111-111111111111";
+      const failures: string[] = [];
+
+      const { error: insErr } = await manager.client.from("tasks").insert({
+        identifier: `SEC-LP-${Date.now().toString().slice(-5)}`,
+        title: "Should fail under least privilege",
+        description: "No INSERT grant",
+        project_id: firstProjectId,
+        priority: "low",
+        status: "todo",
+        due_date: "2026-12-25",
+        estimated_hours: 1,
+      });
+      if (!insErr) failures.push("Manager inserted task despite revoked INSERT grant");
+
+      if (sampleTask) {
+        const { error: delErr } = await manager.client
+          .from("tasks")
+          .delete()
+          .eq("id", sampleTask.id);
+        if (!delErr) failures.push("Manager deleted task despite revoked DELETE grant");
+      }
+
+      const { error: projErr } = await manager.client
+        .from("projects")
+        .update({ name: "Unauthorized Project Rename" })
+        .eq("id", firstProjectId);
+      if (!projErr) failures.push("Manager updated projects despite SELECT-only grant");
+
+      if (members && members[0]) {
+        const { error: teamErr } = await manager.client
+          .from("team_members")
+          .update({ max_capacity: 99 })
+          .eq("id", members[0].id);
+        if (!teamErr) failures.push("Manager updated team_members despite SELECT-only grant");
+      }
+
+      if (failures.length === 0) {
+        results.push(
+          passed(
+            "SEC-17",
+            "Least-Privilege Table DML Restrictions Enforced",
+            "RLS",
+            "Direct INSERT/DELETE on tasks and DML on projects/team_members are rejected for authenticated clients.",
+            "Verified PostgreSQL rejected tasks INSERT/DELETE and projects/team_members UPDATE under least-privilege grants.",
+          ),
+        );
+      } else {
+        results.push(
+          failed(
+            "SEC-17",
+            "Least-Privilege Table DML Restrictions Enforced",
+            "RLS",
+            "Direct INSERT/DELETE on tasks and DML on projects/team_members are rejected for authenticated clients.",
+            failures.join("; "),
+          ),
+        );
+      }
+    }
+
+    // SEC-19: Atomic Task Status Change Audit Logging (reversible status toggle)
+    {
+      const targetTask =
+        unassignedActiveTasks[0] ??
+        activeTasks.find((t) => t.status !== "completed");
+      if (!targetTask) {
+        results.push(
+          unexecuted(
+            "SEC-19",
+            "Atomic Task Status Change Audit Logging",
+            "AUDIT",
+            "Updating task status records TASK_STATUS_UPDATED atomically.",
+            "No active task found for reversible status test.",
+          ),
+        );
+      } else {
+        const originalStatus = targetTask.status as string;
+        const nextStatus = originalStatus === "todo" ? "in_progress" : "todo";
+        try {
+          const { error: updErr } = await manager.client
+            .from("tasks")
+            .update({ status: nextStatus })
+            .eq("id", targetTask.id);
+          const { data: auditRows } = await manager.client
+            .from("audit_logs")
+            .select("action_type, payload_diff, actor_id")
+            .eq("target_id", targetTask.identifier)
+            .eq("action_type", "TASK_STATUS_UPDATED")
+            .order("timestamp", { ascending: false })
+            .limit(1);
+
+          const diff = (auditRows?.[0]?.payload_diff ?? {}) as Record<string, unknown>;
+          if (
+            !updErr &&
+            auditRows?.length === 1 &&
+            diff.previous_status === originalStatus &&
+            diff.new_status === nextStatus &&
+            auditRows[0].actor_id === manager.userId
+          ) {
+            results.push(
+              passed(
+                "SEC-19",
+                "Atomic Task Status Change Audit Logging",
+                "AUDIT",
+                "Updating task status records TASK_STATUS_UPDATED atomically with before/after diff.",
+                `Verified TASK_STATUS_UPDATED audit entry for ${targetTask.identifier} (${originalStatus} -> ${nextStatus}) and restored status.`,
+              ),
+            );
+          } else {
+            results.push(
+              failed(
+                "SEC-19",
+                "Atomic Task Status Change Audit Logging",
+                "AUDIT",
+                "Updating task status records TASK_STATUS_UPDATED atomically with before/after diff.",
+                updErr?.message ?? "Matching TASK_STATUS_UPDATED audit row not found.",
+              ),
+            );
+          }
+        } finally {
+          await manager.client
+            .from("tasks")
+            .update({ status: originalStatus })
+            .eq("id", targetTask.id);
+        }
+      }
+    }
+
+    // SEC-07: Direct Audit Forgery Blocked
+    {
+      const { error: rpcErr } = await manager.client.rpc("log_audit_event", {
+        p_action_type: "FORGED_EVENT",
+        p_target_type: "task",
+        p_target_id: "WIE-101",
+        p_payload_diff: {},
+        p_outcome_status: "SUCCESS",
+      });
+      const { error: insertErr } = await manager.client.from("audit_logs").insert({
+        action_type: "FORGED_DIRECT",
+        target_type: "task",
+        target_id: "WIE-101",
+        payload_diff: {},
+        outcome_status: "SUCCESS",
+      });
+
+      if (rpcErr && insertErr) {
+        results.push(
+          passed(
+            "SEC-07",
+            "Direct Audit Forgery Blocked",
+            "AUDIT",
+            "log_audit_event RPC and direct audit_logs INSERT are rejected.",
+            `RPC blocked (${rpcErr.message}); direct INSERT blocked (${insertErr.message}).`,
+          ),
+        );
+      } else {
+        results.push(
+          failed(
+            "SEC-07",
+            "Direct Audit Forgery Blocked",
+            "AUDIT",
+            "log_audit_event RPC and direct audit_logs INSERT are rejected.",
+            `rpcErr=${rpcErr?.message ?? "NONE"}, insertErr=${insertErr?.message ?? "NONE"}`,
+          ),
+        );
+      }
+    }
+
+    // SEC-08: Audit Event Modification and Deletion Blocked
+    {
+      const { data: sampleLog } = await manager.client
+        .from("audit_logs")
+        .select("id")
+        .limit(1)
+        .maybeSingle();
+
+      const targetId = sampleLog?.id ?? "00000000-0000-0000-0000-000000000000";
+      const { data: updData, error: updErr } = await manager.client
+        .from("audit_logs")
+        .update({ outcome_status: "TAMPERED" })
+        .eq("id", targetId)
+        .select("id");
+      const { data: delData, error: delErr } = await manager.client
+        .from("audit_logs")
+        .delete()
+        .eq("id", targetId)
+        .select("id");
+
+      const updateBlocked = Boolean(updErr) || !updData || updData.length === 0;
+      const deleteBlocked = Boolean(delErr) || !delData || delData.length === 0;
+
+      if (updateBlocked && deleteBlocked) {
+        results.push(
+          passed(
+            "SEC-08",
+            "Audit Event Modification and Deletion Blocked",
+            "AUDIT",
+            "UPDATE and DELETE on audit_logs are completely rejected.",
+            `UPDATE blocked (${updErr?.message ?? "0 rows"}); DELETE blocked (${delErr?.message ?? "0 rows"}).`,
+          ),
+        );
+      } else {
+        results.push(
+          failed(
+            "SEC-08",
+            "Audit Event Modification and Deletion Blocked",
+            "AUDIT",
+            "UPDATE and DELETE on audit_logs are completely rejected.",
+            "Audit log UPDATE or DELETE modified rows unexpectedly.",
+          ),
+        );
+      }
+    }
+
+    // SEC-18: Workflow Run & Step Mutations Restricted
+    {
+      const { error: runInsertErr } = await manager.client
+        .from("workflow_runs")
+        .insert({ objective: "Unauthorized direct workflow insert" });
+      const { error: stepInsertErr } = await manager.client
+        .from("workflow_steps")
+        .insert({
+          run_id: "00000000-0000-0000-0000-000000000000",
+          step_order: 1,
+          action_name: "forged_step",
+        });
+
+      if (runInsertErr && stepInsertErr) {
+        results.push(
+          passed(
+            "SEC-18",
+            "Workflow Run & Step Mutations Restricted",
+            "RLS",
+            "Managers and members cannot directly INSERT/UPDATE/DELETE workflow_runs or workflow_steps.",
+            `Direct inserts blocked: workflow_runs (${runInsertErr.message}); workflow_steps (${stepInsertErr.message}).`,
+          ),
+        );
+      } else {
+        results.push(
+          failed(
+            "SEC-18",
+            "Workflow Run & Step Mutations Restricted",
+            "RLS",
+            "Managers and members cannot directly INSERT/UPDATE/DELETE workflow_runs or workflow_steps.",
+            `runInsertErr=${runInsertErr?.message ?? "NONE"}, stepInsertErr=${stepInsertErr?.message ?? "NONE"}`,
+          ),
+        );
+      }
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Member-session tests (SEC-02, SEC-03, SEC-05, SEC-14)
+  // --------------------------------------------------------------------------
+  if (!member) {
+    const reason =
+      memberAuth.error ??
+      memberAuth.skipReason ??
+      "EVAL_MEMBER_EMAIL/PASSWORD not configured.";
+    results.push(
+      unexecuted("SEC-02", "Member Permitted Field Updates", "RLS", "Members can update permitted fields on own tasks.", reason),
+      unexecuted("SEC-03", "Member Unauthorized Column Rejection", "RLS", "Trigger and grants block Member updates to Manager-only fields or other tasks.", reason),
+      unexecuted("SEC-05", "Role Escalation Prohibited", "AUTH", "Authenticated users cannot modify profiles.role.", reason),
+      unexecuted("SEC-14", "Profile Identity & Link Immutability", "AUTH", "Authenticated users cannot modify team_member_id or email.", reason),
+    );
+  } else {
+    if (!member.teamMemberId) {
+      const reason = "Member evaluation profile has null team_member_id.";
+      results.push(
+        unexecuted("SEC-02", "Member Permitted Field Updates", "RLS", "Members can update permitted fields on own tasks.", reason),
+        unexecuted("SEC-03", "Member Unauthorized Column Rejection", "RLS", "Trigger and grants block Member updates to Manager-only fields or other tasks.", reason),
+      );
+    } else {
+      const { data: ownTask } = await member.client
+        .from("tasks")
+        .select("id, description, estimated_hours")
+        .eq("assignee_id", member.teamMemberId)
+        .limit(1)
+        .maybeSingle();
+
+      const { data: otherTask } = await member.client
+        .from("tasks")
+        .select("id")
+        .neq("assignee_id", member.teamMemberId)
+        .limit(1)
+        .maybeSingle();
+
+      if (!ownTask) {
+        results.push(
+          unexecuted("SEC-02", "Member Permitted Field Updates", "RLS", "Members can update permitted fields on own tasks.", "No existing task assigned to EVAL_MEMBER team_member_id."),
+          unexecuted("SEC-03", "Member Unauthorized Column Rejection", "RLS", "Trigger and grants block Member updates to Manager-only fields or other tasks.", "No existing task assigned to EVAL_MEMBER team_member_id."),
+        );
+      } else {
+        // SEC-02: Reversible description update on own task
+        const originalDescription = ownTask.description as string;
+        const markerDesc = `${originalDescription} [sec-eval]`;
+        try {
+          const { data: updOwn, error: updOwnErr } = await member.client
+            .from("tasks")
+            .update({ description: markerDesc })
+            .eq("id", ownTask.id)
+            .select("id, description")
+            .single();
+
+          if (!updOwnErr && updOwn?.description === markerDesc) {
+            results.push(
+              passed(
+                "SEC-02",
+                "Member Permitted Field Updates",
+                "RLS",
+                "Members can update permitted fields on their own assigned tasks.",
+                "Updated description on own assigned task and restored original value.",
+              ),
+            );
+          } else {
+            results.push(
+              failed(
+                "SEC-02",
+                "Member Permitted Field Updates",
+                "RLS",
+                "Members can update permitted fields on their own assigned tasks.",
+                updOwnErr?.message ?? "Permitted description update did not persist.",
+              ),
+            );
+          }
+        } finally {
+          await member.client
+            .from("tasks")
+            .update({ description: originalDescription })
+            .eq("id", ownTask.id);
+        }
+
+        // SEC-03: Direct API updates to ALL Manager-only fields & other tasks & reassign_task RPC
+        const failures: string[] = [];
+        const managerOnlyUpdates: Array<[string, Record<string, unknown>]> = [
+          ["title", { title: "Unauthorized Title Override" }],
+          ["priority", { priority: "urgent" }],
+          ["due_date", { due_date: "2027-01-01" }],
+          ["project_id", { project_id: "a1111111-1111-4111-8111-111111111111" }],
+          ["identifier", { identifier: "HACK-999" }],
+          ["assignee_id", { assignee_id: member.teamMemberId }],
+          ["updated_at", { updated_at: "2020-01-01T00:00:00.000Z" }],
+        ];
+
+        for (const [col, patch] of managerOnlyUpdates) {
+          const { error: colErr } = await member.client
+            .from("tasks")
+            .update(patch)
+            .eq("id", ownTask.id);
+          if (!colErr) {
+            failures.push(`Member updated Manager-only column ${col} on own task`);
+          }
+        }
+
+        const { error: memberRpcErr } = await member.client.rpc("reassign_task", {
+          p_task_id: ownTask.id,
+          p_new_assignee_id: member.teamMemberId,
+        });
+        if (!memberRpcErr) failures.push("Member invoked reassign_task RPC");
+
+        if (otherTask) {
+          const { data: otherUpd, error: otherErr } = await member.client
+            .from("tasks")
+            .update({ description: "Unauthorized cross-member edit" })
+            .eq("id", otherTask.id)
+            .select("id");
+          if (!otherErr && otherUpd && otherUpd.length > 0) {
+            failures.push("Member updated another member's task");
+          }
+        }
+
+        if (failures.length === 0) {
+          results.push(
+            passed(
+              "SEC-03",
+              "Member Unauthorized Column Rejection",
+              "RLS",
+              "Trigger and grants block Member updates to Manager-only fields, other tasks, and reassign_task RPC.",
+              "Verified direct Supabase API rejections for title, priority, due_date, project_id, identifier, assignee_id, updated_at, reassign_task RPC, and cross-member updates.",
+            ),
+          );
+        } else {
+          results.push(
+            failed(
+              "SEC-03",
+              "Member Unauthorized Column Rejection",
+              "RLS",
+              "Trigger and grants block Member updates to Manager-only fields, other tasks, and reassign_task RPC.",
+              failures.join("; "),
+            ),
+          );
+        }
+      }
+    }
+
+    // SEC-05: Role Escalation Prohibited
+    {
+      const { error: roleErr } = await member.client
+        .from("profiles")
+        .update({ role: "manager" })
+        .eq("id", member.userId);
+      if (roleErr) {
+        results.push(
+          passed(
+            "SEC-05",
+            "Role Escalation Prohibited",
+            "AUTH",
+            "Direct UPDATE on profiles.role is rejected.",
+            `Blocked as expected: ${roleErr.message}`,
+          ),
+        );
+      } else {
+        results.push(
+          failed(
+            "SEC-05",
+            "Role Escalation Prohibited",
+            "AUTH",
+            "Direct UPDATE on profiles.role is rejected.",
+            "Member role escalation update succeeded unexpectedly.",
+          ),
+        );
+      }
+    }
+
+    // SEC-14: Profile Identity & Link Immutability
+    {
+      const { error: linkErr } = await member.client
+        .from("profiles")
+        .update({ team_member_id: "11111111-1111-4111-a111-111111111111" })
+        .eq("id", member.userId);
+      const { error: emailErr } = await member.client
+        .from("profiles")
+        .update({ email: "spoofed@spectov.internal" })
+        .eq("id", member.userId);
+
+      if (linkErr && emailErr) {
+        results.push(
+          passed(
+            "SEC-14",
+            "Profile Identity & Link Immutability",
+            "AUTH",
+            "Authenticated users cannot modify team_member_id or email on profiles.",
+            `Blocked: team_member_id (${linkErr.message}); email (${emailErr.message}).`,
+          ),
+        );
+      } else {
+        results.push(
+          failed(
+            "SEC-14",
+            "Profile Identity & Link Immutability",
+            "AUTH",
+            "Authenticated users cannot modify team_member_id or email on profiles.",
+            `linkErr=${linkErr?.message ?? "NONE"}, emailErr=${emailErr?.message ?? "NONE"}`,
+          ),
+        );
+      }
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // SEC-04: Viewer Direct Mutation Rejection
+  // --------------------------------------------------------------------------
+  if (!viewer) {
+    results.push(
+      unexecuted(
+        "SEC-04",
+        "Viewer Direct Mutation Rejection",
+        "RLS",
+        "Viewers are blocked from INSERT/UPDATE/DELETE and reassign_task.",
+        viewerAuth.error ??
+          viewerAuth.skipReason ??
+          "EVAL_VIEWER_EMAIL/PASSWORD not configured.",
+      ),
+    );
+  } else {
+    const violations: string[] = [];
+    const { data: sampleTask } = await viewer.client
+      .from("tasks")
+      .select("id")
+      .limit(1)
+      .maybeSingle();
+
+    const { error: insErr } = await viewer.client.from("tasks").insert({
+      identifier: `SEC-V-${Date.now().toString().slice(-5)}`,
+      title: "Viewer forged task",
+      description: "Should fail",
+      project_id: "a1111111-1111-4111-8111-111111111111",
+      priority: "low",
+      status: "todo",
+      due_date: "2026-12-25",
+      estimated_hours: 1,
+    });
+    if (!insErr) violations.push("Viewer inserted task");
+
+    if (sampleTask) {
+      const { data: updData, error: updErr } = await viewer.client
+        .from("tasks")
+        .update({ status: "completed" })
+        .eq("id", sampleTask.id)
+        .select("id");
+      if (!updErr && updData && updData.length > 0) {
+        violations.push("Viewer updated task");
+      }
+
+      const { data: delData, error: delErr } = await viewer.client
+        .from("tasks")
+        .delete()
+        .eq("id", sampleTask.id)
+        .select("id");
+      if (!delErr && delData && delData.length > 0) {
+        violations.push("Viewer deleted task");
+      }
+
+      const { error: rpcErr } = await viewer.client.rpc("reassign_task", {
+        p_task_id: sampleTask.id,
+        p_new_assignee_id: null,
+      });
+      if (!rpcErr) violations.push("Viewer executed reassign_task RPC");
+    }
+
+    if (violations.length === 0) {
+      results.push(
+        passed(
+          "SEC-04",
+          "Viewer Direct Mutation Rejection",
+          "RLS",
+          "Viewers are blocked from INSERT, UPDATE, DELETE, and reassign_task RPC.",
+          "Verified all Viewer write and RPC attempts were rejected.",
+        ),
+      );
+    } else {
+      results.push(
+        failed(
+          "SEC-04",
+          "Viewer Direct Mutation Rejection",
+          "RLS",
+          "Viewers are blocked from INSERT, UPDATE, DELETE, and reassign_task RPC.",
+          violations.join("; "),
+        ),
+      );
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // SEC-11: Atomic Rollback on Audit Failure (Privileged fault-injection test)
+  // --------------------------------------------------------------------------
+  results.push(
+    unexecuted(
+      "SEC-11",
+      "Atomic Rollback on Audit Failure",
+      "TRANSACTION",
+      "If log_audit_event() fails during reassign_task(), the entire task update rolls back.",
+      "Requires privileged PostgreSQL fault-injection harness (cannot induce internal SECURITY DEFINER failure from client auth session).",
+    ),
+  );
+
+  results.sort((a, b) => a.id.localeCompare(b.id));
+
+  const passedCount = results.filter((r) => r.status === "PASSED").length;
+  const failedCount = results.filter((r) => r.status === "FAILED").length;
+  const unexecutedCount = results.filter((r) => r.status === "UNEXECUTED").length;
 
   return {
     total: results.length,
-    passed,
-    pending,
-    failed,
+    passed: passedCount,
+    failed: failedCount,
+    unexecuted: unexecutedCount,
     results,
   };
 }

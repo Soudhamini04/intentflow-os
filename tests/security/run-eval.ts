@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { runSecurityEvaluation } from "./rls-evaluation.test";
+import { runSecurityEvaluation } from "./rls-evaluation.test.ts";
 
 type StaticCheck = {
   id: string;
@@ -10,6 +10,33 @@ type StaticCheck = {
   details: string;
 };
 
+/**
+ * Loads .env.local into process.env for CLI execution without printing or overwriting existing env vars.
+ */
+function loadLocalEnvIfPresent(): void {
+  const envPath = path.join(process.cwd(), ".env.local");
+  if (!fs.existsSync(envPath)) return;
+
+  const content = fs.readFileSync(envPath, "utf-8");
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eqIndex = line.indexOf("=");
+    if (eqIndex <= 0) continue;
+    const key = line.slice(0, eqIndex).trim();
+    let value = line.slice(eqIndex + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    if (key && process.env[key] === undefined) {
+      process.env[key] = value;
+    }
+  }
+}
+
 function runStaticSqlVerification(): StaticCheck[] {
   const rootDir = process.cwd();
   const migrationPath = path.join(
@@ -18,9 +45,18 @@ function runStaticSqlVerification(): StaticCheck[] {
     "migrations",
     "20261130_phase2_init.sql",
   );
+  const incrementalMigrationPath = path.join(
+    rootDir,
+    "supabase",
+    "migrations",
+    "20261201_phase2_grants_and_audit.sql",
+  );
   const seedPath = path.join(rootDir, "supabase", "seed.sql");
 
   const migrationSql = fs.readFileSync(migrationPath, "utf-8");
+  const incrementalSql = fs.existsSync(incrementalMigrationPath)
+    ? fs.readFileSync(incrementalMigrationPath, "utf-8")
+    : "";
   const seedSql = fs.readFileSync(seedPath, "utf-8");
 
   const checks: StaticCheck[] = [
@@ -125,7 +161,7 @@ function runStaticSqlVerification(): StaticCheck[] {
       file: "20261130_phase2_init.sql",
       passed:
         migrationSql.includes("app_has_active_profile()") &&
-        migrationSql.includes("CREATE POLICY \"tasks_select_authenticated\" ON public.tasks") &&
+        migrationSql.includes('CREATE POLICY "tasks_select_authenticated" ON public.tasks') &&
         migrationSql.includes("USING (public.app_has_active_profile())"),
       details:
         "Verified app_has_active_profile() gates SELECT access across all application tables.",
@@ -163,14 +199,57 @@ function runStaticSqlVerification(): StaticCheck[] {
       details:
         "Verified Sarah Jenkins (unavailable) and Alex Rivera (5/4 overloaded workload) are preserved as test fixtures.",
     },
+    {
+      id: "STAT-14",
+      name: "Incremental Least-Privilege Grants & Transactional Migration",
+      file: "20261201_phase2_grants_and_audit.sql",
+      passed:
+        incrementalSql.includes("BEGIN;") &&
+        incrementalSql.includes("COMMIT;") &&
+        incrementalSql.includes("REVOKE ALL ON TABLE") &&
+        incrementalSql.includes("FROM PUBLIC, anon, authenticated;") &&
+        incrementalSql.includes("GRANT SELECT ON TABLE") &&
+        incrementalSql.includes("GRANT UPDATE (full_name) ON TABLE public.profiles TO authenticated;") &&
+        !incrementalSql.includes("GRANT INSERT") &&
+        !incrementalSql.includes("GRANT DELETE") &&
+        !incrementalSql.includes("updated_at\n) ON TABLE public.tasks") &&
+        incrementalSql.includes("trg_fn_audit_task_changes"),
+      details:
+        "Verified incremental migration is wrapped in BEGIN/COMMIT, revokes all prior table/column privileges before least-privilege SELECT/column grants, omits INSERT/DELETE/updated_at grants, and deduplicates task audit events.",
+    },
+    {
+      id: "STAT-15",
+      name: "reassign_task Strict Manager Authorization (No service_role Bypass)",
+      file: "20261201_phase2_grants_and_audit.sql",
+      passed:
+        incrementalSql.includes("CREATE OR REPLACE FUNCTION public.reassign_task") &&
+        incrementalSql.includes("IF v_role IS NULL OR v_role IS DISTINCT FROM 'manager' THEN") &&
+        !incrementalSql.includes("IS DISTINCT FROM 'service_role'"),
+      details:
+        "Verified reassign_task requires an authenticated Manager role with no service_role authorization exception.",
+    },
+    {
+      id: "STAT-16",
+      name: "Explicit Column-Level Privilege Inspection & Revocation",
+      file: "20261201_phase2_grants_and_audit.sql",
+      passed:
+        incrementalSql.includes("FROM information_schema.column_privileges") &&
+        incrementalSql.includes("REVOKE %s (%I) ON TABLE %I.%I FROM %s") &&
+        incrementalSql.includes("REVOKE INSERT, UPDATE, REFERENCES") &&
+        incrementalSql.includes("Unexpected column-level privileges remain"),
+      details:
+        "Verified migration explicitly inspects information_schema.column_privileges, revokes pre-existing column privileges across all workspace tables, and asserts zero unexpected column grants remain.",
+    },
   ];
 
   return checks;
 }
 
 async function main() {
+  loadLocalEnvIfPresent();
+
   console.log("================================================================================");
-  console.log("IntentFlow OS · Phase 2 Static SQL & Security Integration Evaluation");
+  console.log("IntentFlow OS · Phase 2 Static SQL & Live Security Integration Evaluation");
   console.log("SpectoV SNH'26 (Problem ID: SNH-WD-05)");
   console.log("================================================================================\n");
 
@@ -187,36 +266,44 @@ async function main() {
   console.log(`\nStatic SQL Checks Summary: ${staticPassed}/${staticChecks.length} Passed.\n`);
 
   // PART 2: REMOTE DATABASE SECURITY INVARIANT EVALUATION
-  console.log("--- PART 2: REMOTE DATABASE SECURITY INVARIANTS EVALUATION ---");
-  console.log("Note: Database execution tests require a live Supabase connection with JWT auth.");
-  console.log("They are NOT reported as verified until executed against a remote database.\n");
+  console.log("--- PART 2: LIVE REMOTE DATABASE SECURITY EVALUATION ---");
+  console.log("Executing real anon and authenticated session assertions (no service_role bypass).\n");
 
   const evaluation = await runSecurityEvaluation();
 
   console.log(`Total Invariants Defined: ${evaluation.total}`);
-  console.log(`Passed (Live Remote DB):  ${evaluation.passed}`);
-  console.log(`Pending Remote Execution: ${evaluation.pending}`);
-  console.log(`Failed:                   ${evaluation.failed}\n`);
+  console.log(`Passed (Executed Live):   ${evaluation.passed}`);
+  console.log(`Failed (Executed Live):   ${evaluation.failed}`);
+  console.log(`Unexecuted:               ${evaluation.unexecuted}\n`);
 
   for (const r of evaluation.results) {
     const statusLabel =
       r.status === "PASSED"
-        ? "[LIVE REMOTE PASS]"
-        : r.status === "PENDING_REMOTE_SETUP"
-          ? "[PENDING REMOTE DB]"
-          : "[FAIL]";
+        ? "[PASS]"
+        : r.status === "FAILED"
+          ? "[FAIL]"
+          : "[UNEXECUTED]";
 
     console.log(`${statusLabel} ${r.id}: ${r.name}`);
     console.log(`  Category: ${r.category}`);
     console.log(`  Expected: ${r.expectedOutcome}`);
-    console.log(`  Status:   ${r.actualOutcome}\n`);
+    console.log(`  Actual:   ${r.actualOutcome}\n`);
   }
 
   console.log("================================================================================");
   console.log("EVALUATION CONCLUSION:");
-  console.log(`Static Migration Review:   ${staticPassed === staticChecks.length ? "ALL CHECKS PASSED (Hardened)" : "FAILURES DETECTED"}`);
-  console.log(`Live Database Testing:     AWAITING REMOTE CREDENTIALS (${evaluation.pending} pending live setup)`);
+  console.log(`Static Migration Review:   ${staticPassed}/${staticChecks.length} Passed`);
+  console.log(
+    `Live Database Assertions:  ${evaluation.passed} Passed, ${evaluation.failed} Failed, ${evaluation.unexecuted} Unexecuted`,
+  );
   console.log("================================================================================");
+
+  if (staticPassed < staticChecks.length || evaluation.failed > 0) {
+    process.exitCode = 1;
+  }
 }
 
-main().catch(console.error);
+main().catch((err) => {
+  console.error("Security evaluation runner error:", err);
+  process.exitCode = 1;
+});

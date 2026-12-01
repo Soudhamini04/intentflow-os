@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Suspense } from "react";
 import { AlertCircle } from "lucide-react";
 import { TasksView } from "@/components/tasks/tasks-view";
+import { getCurrentUserContext } from "@/lib/data/auth";
 import { getWorkspaceData } from "@/lib/data/workspace";
 import { getRequestTimeContext } from "@/lib/server-date";
 
@@ -34,8 +35,12 @@ function TasksSkeleton() {
 
 async function TasksContent() {
   // Safe request-time execution guarded by connection()
-  const { referenceDate } = await getRequestTimeContext();
-  const { tasks, projects, members, error } = await getWorkspaceData();
+  const [{ referenceDate }, { tasks, projects, members, error }, userContext] =
+    await Promise.all([
+      getRequestTimeContext(),
+      getWorkspaceData(),
+      getCurrentUserContext(),
+    ]);
 
   return (
     <>
@@ -54,6 +59,9 @@ async function TasksContent() {
         projects={projects}
         members={members}
         referenceDate={referenceDate}
+        userRole={userContext.role}
+        currentMemberId={userContext.profile?.teamMemberId ?? null}
+        isAuthenticated={userContext.isAuthenticated}
       />
     </>
   );
