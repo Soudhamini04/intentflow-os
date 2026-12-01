@@ -11,19 +11,21 @@ type ProjectsGridProps = {
   projects: Project[];
   tasks: Task[];
   members: TeamMember[];
+  referenceDate?: string;
 };
 
 export function ProjectsGrid({
   projects,
   tasks,
   members,
+  referenceDate,
 }: ProjectsGridProps) {
   const memberMap = new Map(members.map((m) => [m.id, m]));
 
   return (
     <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
       {projects.map((project) => {
-        const stats = getProjectProgress(project.id, tasks);
+        const stats = getProjectProgress(project.id, tasks, referenceDate);
         const lead = memberMap.get(project.leadId);
 
         return (

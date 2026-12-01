@@ -5,7 +5,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { focusRing } from "@/components/shell/focus";
 import { cn } from "@/lib/cn";
-import { getRouteByPathname, workspace } from "@/lib/navigation";
+import { getRouteByPathname } from "@/lib/navigation";
 
 type TopbarProps = {
   mobileOpen: boolean;
@@ -38,10 +38,10 @@ export function Topbar({ mobileOpen, onOpenMobile }: TopbarProps) {
         <ol className="flex min-w-0 items-center gap-2 text-[13px] leading-4">
           <li className="truncate text-muted">
             {onHome ? (
-              workspace.name
+              "IntentFlow OS"
             ) : (
               <Link href="/" className={cn("rounded-[4px] hover:text-ink", focusRing)}>
-                {workspace.name}
+                IntentFlow OS
               </Link>
             )}
           </li>
@@ -55,11 +55,11 @@ export function Topbar({ mobileOpen, onOpenMobile }: TopbarProps) {
       </nav>
       <div className="flex shrink-0 items-center gap-2">
         <span
-          title="Running with centralized synthetic demo dataset for SpectoV SNH'26"
-          className="hidden items-center gap-1.5 rounded-[4px] border border-line bg-surface px-2 py-1 font-mono text-[11px] text-muted sm:inline-flex"
+          title="SpectoV SNH'26 Workspace · Demo Mode Active"
+          className="hidden items-center gap-1.5 rounded-[4px] border border-line bg-surface px-2 py-1 text-[11px] text-muted sm:inline-flex"
         >
           <span className="size-1.5 rounded-full bg-accent" />
-          Demo Mode
+          SpectoV · Demo Mode
         </span>
         <button
           type="button"

@@ -11,12 +11,18 @@ type OverdueTableProps = {
   tasks: Task[];
   projects: Project[];
   members: TeamMember[];
+  referenceDate?: string;
 };
 
-export function OverdueTable({ tasks, projects, members }: OverdueTableProps) {
+export function OverdueTable({
+  tasks,
+  projects,
+  members,
+  referenceDate,
+}: OverdueTableProps) {
   const overdueTasks = tasks
-    .filter((t) => isTaskOverdue(t))
-    .sort((a, b) => getDaysOverdue(b) - getDaysOverdue(a));
+    .filter((t) => isTaskOverdue(t, referenceDate))
+    .sort((a, b) => getDaysOverdue(b, referenceDate) - getDaysOverdue(a, referenceDate));
 
   const projectMap = new Map(projects.map((p) => [p.id, p]));
   const memberMap = new Map(members.map((m) => [m.id, m]));
@@ -65,7 +71,7 @@ export function OverdueTable({ tasks, projects, members }: OverdueTableProps) {
               const assignee = task.assigneeId
                 ? memberMap.get(task.assigneeId)
                 : null;
-              const days = getDaysOverdue(task);
+              const days = getDaysOverdue(task, referenceDate);
 
               return (
                 <tr key={task.id} className="group hover:bg-surface-elevated/50">

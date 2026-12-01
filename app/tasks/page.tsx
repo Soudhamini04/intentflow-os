@@ -1,7 +1,9 @@
 import type { Metadata } from "next";
 import { Suspense } from "react";
+import { AlertCircle } from "lucide-react";
 import { TasksView } from "@/components/tasks/tasks-view";
-import { demoProjects, demoTasks, demoTeamMembers } from "@/lib/demo-data";
+import { getWorkspaceData } from "@/lib/data/workspace";
+import { getRequestTimeContext } from "@/lib/server-date";
 
 export const metadata: Metadata = {
   title: "Tasks",
@@ -9,10 +11,58 @@ export const metadata: Metadata = {
     "Task tracking, prioritization, and assignment table for the SpectoV workspace.",
 };
 
+async function TasksCountBadge() {
+  const { tasks, isPersisted } = await getWorkspaceData();
+
+  return (
+    <span className="rounded-[4px] border border-line bg-surface px-2.5 py-1 text-[11px] text-muted">
+      {tasks.length} {isPersisted ? "persisted tasks" : "demo tasks"}
+    </span>
+  );
+}
+
+function TasksSkeleton() {
+  return (
+    <div className="flex flex-col gap-5 animate-pulse">
+      {/* Search & Filter Toolbar Skeleton */}
+      <div className="h-20 rounded-[6px] border border-line bg-surface" />
+      {/* Table Skeleton */}
+      <div className="h-96 rounded-[6px] border border-line bg-surface" />
+    </div>
+  );
+}
+
+async function TasksContent() {
+  // Safe request-time execution guarded by connection()
+  const { referenceDate } = await getRequestTimeContext();
+  const { tasks, projects, members, error } = await getWorkspaceData();
+
+  return (
+    <>
+      {error && (
+        <div className="flex items-start gap-3 rounded-[6px] border border-error/30 bg-error/10 p-4 text-[13px] text-error">
+          <AlertCircle className="size-5 shrink-0 mt-0.5" />
+          <div>
+            <strong className="block font-medium">Database Query Error</strong>
+            <p className="mt-0.5 text-[12px] text-error/90">{error}</p>
+          </div>
+        </div>
+      )}
+
+      <TasksView
+        tasks={tasks}
+        projects={projects}
+        members={members}
+        referenceDate={referenceDate}
+      />
+    </>
+  );
+}
+
 export default function TasksPage() {
   return (
     <div className="flex flex-col gap-6 p-4 sm:p-6 lg:p-8">
-      {/* Page Header */}
+      {/* Page Header - Static Shell */}
       <div className="flex flex-col gap-1 border-b border-line pb-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-xl font-medium tracking-tight text-ink">
@@ -23,24 +73,21 @@ export default function TasksPage() {
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <span className="rounded-[4px] border border-line bg-surface px-2.5 py-1 font-mono text-[11px] text-muted">
-            {demoTasks.length} synthetic tasks
-          </span>
+          <Suspense
+            fallback={
+              <span className="rounded-[4px] border border-line bg-surface px-2.5 py-1 text-[11px] text-muted">
+                Loading...
+              </span>
+            }
+          >
+            <TasksCountBadge />
+          </Suspense>
         </div>
       </div>
 
-      <Suspense
-        fallback={
-          <div className="flex h-32 items-center justify-center rounded-[6px] border border-line bg-surface font-mono text-sm text-muted">
-            Loading tasks...
-          </div>
-        }
-      >
-        <TasksView
-          tasks={demoTasks}
-          projects={demoProjects}
-          members={demoTeamMembers}
-        />
+      {/* Dynamic Request-Time Content streamed within Suspense */}
+      <Suspense fallback={<TasksSkeleton />}>
+        <TasksContent />
       </Suspense>
     </div>
   );

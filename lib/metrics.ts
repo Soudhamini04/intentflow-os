@@ -1,4 +1,4 @@
-import { DEMO_REFERENCE_DATE } from "@/lib/demo-data";
+import { getDaysOverdue, isTaskOverdue } from "@/lib/date";
 import type {
   Project,
   Task,
@@ -6,36 +6,8 @@ import type {
   WorkspaceMetrics,
 } from "@/lib/types";
 
-/**
- * Returns whether a task is overdue relative to the deterministic reference date.
- * Completed tasks are never considered overdue.
- */
-export function isTaskOverdue(
-  task: Task,
-  referenceDate = DEMO_REFERENCE_DATE,
-): boolean {
-  if (task.status === "completed") {
-    return false;
-  }
-  return task.dueDate < referenceDate;
-}
-
-/**
- * Calculates how many days a task is overdue relative to the reference date.
- * Returns 0 if not overdue.
- */
-export function getDaysOverdue(
-  task: Task,
-  referenceDate = DEMO_REFERENCE_DATE,
-): number {
-  if (!isTaskOverdue(task, referenceDate)) {
-    return 0;
-  }
-  const refTime = new Date(referenceDate).getTime();
-  const dueTime = new Date(task.dueDate).getTime();
-  const diffDays = Math.ceil((refTime - dueTime) / (1000 * 60 * 60 * 24));
-  return Math.max(0, diffDays);
-}
+// Re-export date helpers for backward compatibility
+export { getDaysOverdue, isTaskOverdue };
 
 /**
  * Calculates metrics for a specific project.
@@ -43,6 +15,7 @@ export function getDaysOverdue(
 export function getProjectProgress(
   projectId: string,
   tasks: Task[],
+  referenceDate?: string,
 ): {
   total: number;
   completed: number;
@@ -70,7 +43,7 @@ export function getProjectProgress(
   const inProgress = projectTasks.filter((t) => t.status === "in_progress" || t.status === "in_review").length;
   const todo = projectTasks.filter((t) => t.status === "todo").length;
   const backlog = projectTasks.filter((t) => t.status === "backlog").length;
-  const overdue = projectTasks.filter((t) => isTaskOverdue(t)).length;
+  const overdue = projectTasks.filter((t) => isTaskOverdue(t, referenceDate)).length;
   const progressPercentage = Math.round((completed / total) * 100);
 
   return {
@@ -90,6 +63,7 @@ export function getProjectProgress(
 export function getMemberWorkload(
   member: TeamMember,
   tasks: Task[],
+  referenceDate?: string,
 ): {
   assignedCount: number;
   activeCount: number;
@@ -100,10 +74,9 @@ export function getMemberWorkload(
 } {
   const memberTasks = tasks.filter((t) => t.assigneeId === member.id);
   const completedCount = memberTasks.filter((t) => t.status === "completed").length;
-  const activeCount = memberTasks.filter(
-    (t) => t.status === "in_progress" || t.status === "in_review" || t.status === "todo",
-  ).length;
-  const overdueCount = memberTasks.filter((t) => isTaskOverdue(t)).length;
+  // Consistent workload definition: all assigned non-completed tasks
+  const activeCount = memberTasks.filter((t) => t.status !== "completed").length;
+  const overdueCount = memberTasks.filter((t) => isTaskOverdue(t, referenceDate)).length;
 
   const capacityUtilization =
     member.maxCapacity > 0
@@ -129,15 +102,15 @@ export function getWorkspaceMetrics(
   tasks: Task[],
   projects: Project[],
   members: TeamMember[],
+  referenceDate?: string,
 ): WorkspaceMetrics {
   const totalTasks = tasks.length;
   const completedTasks = tasks.filter((t) => t.status === "completed").length;
-  const inProgressTasks = tasks.filter(
-    (t) => t.status === "in_progress" || t.status === "in_review",
-  ).length;
+  const inProgressTasks = tasks.filter((t) => t.status === "in_progress").length;
+  const inReviewTasks = tasks.filter((t) => t.status === "in_review").length;
   const todoTasks = tasks.filter((t) => t.status === "todo").length;
   const backlogTasks = tasks.filter((t) => t.status === "backlog").length;
-  const overdueTasksCount = tasks.filter((t) => isTaskOverdue(t)).length;
+  const overdueTasksCount = tasks.filter((t) => isTaskOverdue(t, referenceDate)).length;
   const unassignedTasksCount = tasks.filter((t) => !t.assigneeId).length;
 
   const completionRate =
@@ -150,7 +123,7 @@ export function getWorkspaceMetrics(
 
   let totalProgress = 0;
   for (const project of projects) {
-    const { progressPercentage } = getProjectProgress(project.id, tasks);
+    const { progressPercentage } = getProjectProgress(project.id, tasks, referenceDate);
     totalProgress += progressPercentage;
   }
   const averageProjectProgress =
@@ -163,7 +136,7 @@ export function getWorkspaceMetrics(
     if (member.availability === "unavailable") {
       unavailableMembersCount++;
     }
-    const { isOverloaded } = getMemberWorkload(member, tasks);
+    const { isOverloaded } = getMemberWorkload(member, tasks, referenceDate);
     if (isOverloaded || member.currentWorkload > member.maxCapacity) {
       overloadedMembersCount++;
     }
@@ -173,6 +146,7 @@ export function getWorkspaceMetrics(
     totalTasks,
     completedTasks,
     inProgressTasks,
+    inReviewTasks,
     todoTasks,
     backlogTasks,
     overdueTasksCount,

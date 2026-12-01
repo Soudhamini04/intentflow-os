@@ -10,9 +10,10 @@ import { cn } from "@/lib/cn";
 type TeamWorkloadProps = {
   members: TeamMember[];
   tasks: Task[];
+  referenceDate?: string;
 };
 
-export function TeamWorkload({ members, tasks }: TeamWorkloadProps) {
+export function TeamWorkload({ members, tasks, referenceDate }: TeamWorkloadProps) {
   return (
     <div className="rounded-[6px] border border-line bg-surface p-4 sm:p-5">
       <div className="flex items-center justify-between">
@@ -36,7 +37,7 @@ export function TeamWorkload({ members, tasks }: TeamWorkloadProps) {
 
       <div className="mt-4 flex flex-col divide-y divide-line">
         {members.map((member) => {
-          const stats = getMemberWorkload(member, tasks);
+          const stats = getMemberWorkload(member, tasks, referenceDate);
 
           return (
             <div key={member.id} className="py-2.5 first:pt-0 last:pb-0">

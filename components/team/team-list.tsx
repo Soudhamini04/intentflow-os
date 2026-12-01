@@ -10,13 +10,14 @@ import { cn } from "@/lib/cn";
 type TeamListProps = {
   members: TeamMember[];
   tasks: Task[];
+  referenceDate?: string;
 };
 
-export function TeamList({ members, tasks }: TeamListProps) {
+export function TeamList({ members, tasks, referenceDate }: TeamListProps) {
   return (
     <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
       {members.map((member) => {
-        const stats = getMemberWorkload(member, tasks);
+        const stats = getMemberWorkload(member, tasks, referenceDate);
 
         return (
           <div

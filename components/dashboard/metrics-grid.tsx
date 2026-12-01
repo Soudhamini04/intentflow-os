@@ -20,9 +20,9 @@ export function MetricsGrid({ metrics }: MetricsGridProps) {
       accent: "text-ink",
     },
     {
-      title: "Active in Progress",
+      title: "In-Progress Tasks",
       value: metrics.inProgressTasks,
-      subtext: `${metrics.todoTasks} in queue · ${metrics.backlogTasks} backlog`,
+      subtext: `${metrics.inReviewTasks} in review · ${metrics.todoTasks} in queue · ${metrics.backlogTasks} backlog`,
       icon: CheckCircle2,
       accent: "text-accent",
     },
@@ -37,7 +37,7 @@ export function MetricsGrid({ metrics }: MetricsGridProps) {
     {
       title: "Active Projects",
       value: metrics.activeProjects,
-      subtext: `Avg project velocity: ${metrics.averageProjectProgress}%`,
+      subtext: `Avg project progress: ${metrics.averageProjectProgress}%`,
       icon: FolderKanban,
       accent: "text-ink",
     },

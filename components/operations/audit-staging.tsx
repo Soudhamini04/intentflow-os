@@ -1,46 +1,42 @@
 import { ScrollText } from "lucide-react";
+import { EmptyState } from "@/components/ui/empty-state";
+import type { AuditLogEntry } from "@/lib/types";
 
-export function AuditStaging() {
-  const genesisEvent = {
-    id: "EVT-0001",
-    timestamp: "2026-11-30T09:00:00Z",
-    actor: "system.genesis",
-    action: "WORKSPACE_INITIALIZED",
-    target: "SpectoV SNH'26 Workspace",
-    details: "IntentFlow OS initialized with centralized synthetic demo dataset.",
-    status: "RECORDED",
-  };
+type AuditStagingProps = {
+  logs?: AuditLogEntry[];
+};
 
+export function AuditStaging({ logs = [] }: AuditStagingProps) {
   const schemaFields = [
     {
-      field: "event_id",
-      type: "string (UUID)",
-      description: "Unique chronological event identifier generated at ingestion.",
+      field: "id",
+      type: "UUID",
+      description: "Unique chronological event identifier generated at row insertion.",
     },
     {
       field: "timestamp",
-      type: "ISO-8601",
-      description: "Precise UTC timestamp recorded at action dispatch.",
+      type: "TIMESTAMPTZ",
+      description: "Precise UTC timestamp recorded at action execution.",
     },
     {
-      field: "actor_id",
-      type: "string",
-      description: "Authenticated workspace member or system agent issuing intent.",
+      field: "actor_id / actor_email",
+      type: "UUID / TEXT",
+      description: "Authenticated workspace member or system agent issuing the action.",
     },
     {
       field: "action_type",
-      type: "enum",
-      description: "Standardized action verb (e.g. TASK_REASSIGN, INTENT_DISPATCH).",
+      type: "TEXT",
+      description: "Standardized action verb (e.g. TASK_REASSIGNED, TASK_STATUS_UPDATED).",
     },
     {
       field: "payload_diff",
-      type: "JSON",
+      type: "JSONB",
       description: "Structured before-and-after state transition diff.",
     },
     {
       field: "outcome_status",
-      type: "enum",
-      description: "Status indicator (SUCCESS, REJECTED_BY_POLICY, FAILED).",
+      type: "TEXT",
+      description: "Execution outcome status (e.g. SUCCESS, FAILED).",
     },
   ];
 
@@ -54,13 +50,12 @@ export function AuditStaging() {
           </div>
           <div>
             <h2 className="text-[14px] font-medium text-ink">
-              Phase 1 Audit Log Specification & Standby
+              Verified Audit Log Stream
             </h2>
             <p className="mt-1 text-[12px] leading-relaxed text-muted">
-              The audit logging system is configured to capture chronological workspace
-              events once the workflow runtime and verified actions are activated in
-              Phase 2. To preserve integrity, no synthetic action events are fabricated.
-              Only the system genesis initialization is recorded.
+              Live audit events captured directly from the database <code className="font-mono text-ink">audit_logs</code> table.
+              All records are generated server-side within the same atomic transaction as the underlying state mutation.
+              No synthetic or fabricated audit events are displayed.
             </p>
           </div>
         </div>
@@ -74,51 +69,67 @@ export function AuditStaging() {
               Workspace Audit Stream
             </h3>
             <p className="mt-0.5 text-[12px] text-muted">
-              Chronological log of workspace state modifications
+              Live chronological log of verified workspace state mutations
             </p>
           </div>
           <span className="rounded bg-surface-elevated px-2 py-0.5 font-mono text-[11px] text-muted">
-            1 Recorded Event
+            {logs.length} Recorded {logs.length === 1 ? "Event" : "Events"}
           </span>
         </div>
 
-        <div className="mt-4 overflow-x-auto">
-          <table className="w-full text-left text-[12px]">
-            <thead>
-              <tr className="border-b border-line text-muted">
-                <th className="pb-2 font-mono text-[11px] font-normal">Event ID</th>
-                <th className="pb-2 font-mono text-[11px] font-normal">Timestamp</th>
-                <th className="pb-2 font-medium">Actor</th>
-                <th className="pb-2 font-medium">Action</th>
-                <th className="pb-2 font-medium">Target</th>
-                <th className="pb-2 text-right font-medium">Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr className="group hover:bg-surface-elevated/50">
-                <td className="py-3 font-mono text-[11px] text-accent">
-                  {genesisEvent.id}
-                </td>
-                <td className="py-3 font-mono text-[11px] text-muted">
-                  {genesisEvent.timestamp}
-                </td>
-                <td className="py-3 font-mono text-[11px] text-ink">
-                  {genesisEvent.actor}
-                </td>
-                <td className="py-3">
-                  <span className="rounded-[3px] border border-line bg-surface-elevated px-1.5 py-0.5 font-mono text-[10px] text-ink">
-                    {genesisEvent.action}
-                  </span>
-                </td>
-                <td className="py-3 text-muted">{genesisEvent.target}</td>
-                <td className="py-3 text-right">
-                  <span className="rounded bg-success/15 px-2 py-0.5 font-mono text-[10px] text-success">
-                    {genesisEvent.status}
-                  </span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+        <div className="mt-4">
+          {logs.length === 0 ? (
+            <EmptyState
+              icon={ScrollText}
+              title="No audit events recorded yet"
+              description="Audit records are emitted automatically by database functions upon verified task reassignments, status transitions, and workflow executions."
+            />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-[12px]">
+                <thead>
+                  <tr className="border-b border-line text-muted">
+                    <th className="pb-2 font-mono text-[11px] font-normal">Timestamp</th>
+                    <th className="pb-2 font-medium">Actor</th>
+                    <th className="pb-2 font-medium">Role</th>
+                    <th className="pb-2 font-medium">Action</th>
+                    <th className="pb-2 font-medium">Target</th>
+                    <th className="pb-2 text-right font-medium">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  {logs.map((log) => (
+                    <tr key={log.id} className="group hover:bg-surface-elevated/50">
+                      <td className="py-3 font-mono text-[11px] text-muted whitespace-nowrap">
+                        {log.timestamp.slice(0, 19).replace("T", " ")}
+                      </td>
+                      <td className="py-3 text-ink">
+                        {log.actorEmail || "System Agent"}
+                      </td>
+                      <td className="py-3">
+                        <span className="rounded bg-surface-elevated px-1.5 py-0.5 font-mono text-[10px] text-muted uppercase">
+                          {log.actorRole || "system"}
+                        </span>
+                      </td>
+                      <td className="py-3">
+                        <span className="rounded-[3px] border border-line bg-surface-elevated px-1.5 py-0.5 font-mono text-[10px] text-ink">
+                          {log.actionType}
+                        </span>
+                      </td>
+                      <td className="py-3 text-muted font-mono text-[11px]">
+                        {log.targetId || "—"}
+                      </td>
+                      <td className="py-3 text-right">
+                        <span className="rounded bg-success/15 px-2 py-0.5 font-mono text-[10px] text-success">
+                          {log.outcomeStatus}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       </div>
 
@@ -128,7 +139,7 @@ export function AuditStaging() {
           Audit Event Schema Specification
         </h3>
         <p className="mt-0.5 text-[12px] text-muted">
-          Formal field contract for Phase 2 action event streaming
+          Formal field contract stored in PostgreSQL for event traceability
         </p>
 
         <div className="mt-4 overflow-x-auto">

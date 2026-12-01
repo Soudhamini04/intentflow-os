@@ -22,7 +22,11 @@ export const metadata: Metadata = {
     "Intent-native project management for the SpectoV SNH'26 workspace.",
 };
 
-export default function RootLayout({ children }: LayoutProps<"/">) {
+export default function RootLayout({
+  children,
+}: {
+  children: React.ReactNode;
+}) {
   return (
     <html
       lang="en"

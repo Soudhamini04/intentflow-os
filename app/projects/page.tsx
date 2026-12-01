@@ -1,7 +1,10 @@
 import type { Metadata } from "next";
+import { Suspense } from "react";
+import { AlertCircle } from "lucide-react";
 import { ProjectsGrid } from "@/components/projects/projects-grid";
-import { demoProjects, demoTasks, demoTeamMembers } from "@/lib/demo-data";
+import { getWorkspaceData } from "@/lib/data/workspace";
 import { getWorkspaceMetrics } from "@/lib/metrics";
+import { getRequestTimeContext } from "@/lib/server-date";
 
 export const metadata: Metadata = {
   title: "Projects",
@@ -9,12 +12,58 @@ export const metadata: Metadata = {
     "Active initiatives and intent-driven projects for the SpectoV workspace.",
 };
 
-export default function ProjectsPage() {
-  const metrics = getWorkspaceMetrics(demoTasks, demoProjects, demoTeamMembers);
+async function ProjectsHeaderMetrics() {
+  const { referenceDate } = await getRequestTimeContext();
+  const { projects, tasks, members } = await getWorkspaceData();
+  const metrics = getWorkspaceMetrics(tasks, projects, members, referenceDate);
 
   return (
+    <span className="rounded-[4px] border border-line bg-surface px-2.5 py-1 text-[11px] text-muted">
+      {metrics.totalProjects} initiatives · Avg {metrics.averageProjectProgress}% progress
+    </span>
+  );
+}
+
+function ProjectsSkeleton() {
+  return (
+    <div className="grid grid-cols-1 gap-5 lg:grid-cols-3 animate-pulse">
+      {[1, 2, 3].map((i) => (
+        <div key={i} className="h-64 rounded-[6px] border border-line bg-surface p-5" />
+      ))}
+    </div>
+  );
+}
+
+async function ProjectsContent() {
+  const { referenceDate } = await getRequestTimeContext();
+  const { projects, tasks, members, error } = await getWorkspaceData();
+
+  return (
+    <>
+      {error && (
+        <div className="flex items-start gap-3 rounded-[6px] border border-error/30 bg-error/10 p-4 text-[13px] text-error">
+          <AlertCircle className="size-5 shrink-0 mt-0.5" />
+          <div>
+            <strong className="block font-medium">Database Query Error</strong>
+            <p className="mt-0.5 text-[12px] text-error/90">{error}</p>
+          </div>
+        </div>
+      )}
+
+      <ProjectsGrid
+        projects={projects}
+        tasks={tasks}
+        members={members}
+        referenceDate={referenceDate}
+      />
+    </>
+  );
+}
+
+export default function ProjectsPage() {
+  return (
     <div className="flex flex-col gap-6 p-4 sm:p-6 lg:p-8">
-      {/* Header */}
+      {/* Header - Static Shell */}
       <div className="flex flex-col gap-1 border-b border-line pb-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-xl font-medium tracking-tight text-ink">
@@ -25,17 +74,21 @@ export default function ProjectsPage() {
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <span className="rounded-[4px] border border-line bg-surface px-2.5 py-1 font-mono text-[11px] text-muted">
-            {metrics.totalProjects} initiatives · Avg {metrics.averageProjectProgress}% complete
-          </span>
+          <Suspense
+            fallback={
+              <span className="rounded-[4px] border border-line bg-surface px-2.5 py-1 text-[11px] text-muted">
+                Loading...
+              </span>
+            }
+          >
+            <ProjectsHeaderMetrics />
+          </Suspense>
         </div>
       </div>
 
-      <ProjectsGrid
-        projects={demoProjects}
-        tasks={demoTasks}
-        members={demoTeamMembers}
-      />
+      <Suspense fallback={<ProjectsSkeleton />}>
+        <ProjectsContent />
+      </Suspense>
     </div>
   );
 }

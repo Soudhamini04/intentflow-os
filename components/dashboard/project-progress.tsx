@@ -9,18 +9,20 @@ type ProjectProgressProps = {
   projects: Project[];
   tasks: Task[];
   members: TeamMember[];
+  referenceDate?: string;
 };
 
 export function ProjectProgress({
   projects,
   tasks,
   members,
+  referenceDate,
 }: ProjectProgressProps) {
   return (
     <div className="rounded-[6px] border border-line bg-surface p-4 sm:p-5">
       <div className="flex items-center justify-between">
         <div>
-          <h3 className="text-[14px] font-medium text-ink">Project Velocity</h3>
+          <h3 className="text-[14px] font-medium text-ink">Project Progress</h3>
           <p className="mt-0.5 text-[12px] text-muted">
             Active workspace initiatives and completion status
           </p>
@@ -39,7 +41,7 @@ export function ProjectProgress({
 
       <div className="mt-4 flex flex-col divide-y divide-line">
         {projects.map((project) => {
-          const stats = getProjectProgress(project.id, tasks);
+          const stats = getProjectProgress(project.id, tasks, referenceDate);
           const lead = members.find((m) => m.id === project.leadId);
 
           return (

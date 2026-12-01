@@ -13,6 +13,31 @@ export type TaskStatus =
 
 export type ProjectStatus = "planning" | "in_progress" | "completed";
 
+export type WorkflowStatus =
+  | "pending"
+  | "planning"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type WorkflowStepStatus =
+  | "pending"
+  | "running"
+  | "completed"
+  | "failed"
+  | "skipped";
+
+export type Profile = {
+  id: string;
+  email: string;
+  fullName: string;
+  role: Role;
+  teamMemberId: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
 export type TeamMember = {
   id: string;
   name: string;
@@ -24,7 +49,8 @@ export type TeamMember = {
   department: string;
   availability: Availability;
   maxCapacity: number; // Maximum concurrent active tasks
-  currentWorkload: number; // Current active tasks assigned
+  currentWorkload: number; // Derived from all non-completed tasks (status != 'completed')
+  isAssignable?: boolean; // Whether member can be assigned technical developer tasks
 };
 
 export type Project = {
@@ -64,10 +90,47 @@ export type ActivityEvent = {
   timestamp: string;
 };
 
+export type AuditLogEntry = {
+  id: string;
+  timestamp: string;
+  actorId: string | null;
+  actorEmail: string | null;
+  actorRole: string | null;
+  actionType: string;
+  targetType: string;
+  targetId: string | null;
+  payloadDiff: Record<string, unknown>;
+  outcomeStatus: string;
+};
+
+export type WorkflowRun = {
+  id: string;
+  runNumber: number;
+  objective: string;
+  status: WorkflowStatus;
+  initiatedBy: string | null;
+  errorMessage: string | null;
+  createdAt: string;
+  completedAt: string | null;
+};
+
+export type WorkflowStep = {
+  id: string;
+  runId: string;
+  stepOrder: number;
+  actionName: string;
+  status: WorkflowStepStatus;
+  inputPayload: Record<string, unknown>;
+  outputPayload: Record<string, unknown> | null;
+  errorMessage: string | null;
+  executedAt: string | null;
+};
+
 export type WorkspaceMetrics = {
   totalTasks: number;
   completedTasks: number;
   inProgressTasks: number;
+  inReviewTasks: number;
   todoTasks: number;
   backlogTasks: number;
   overdueTasksCount: number;

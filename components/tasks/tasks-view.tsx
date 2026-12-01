@@ -7,7 +7,7 @@ import {
   Search,
 } from "lucide-react";
 import { useSearchParams } from "next/navigation";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { focusRing } from "@/components/shell/focus";
 import { TaskDrawer } from "@/components/tasks/task-drawer";
 import { Avatar } from "@/components/ui/avatar";
@@ -21,6 +21,7 @@ type TasksViewProps = {
   tasks: Task[];
   projects: Project[];
   members: TeamMember[];
+  referenceDate?: string;
 };
 
 type SortField = "dueDate" | "priority" | "identifier" | "title" | "status";
@@ -33,11 +34,26 @@ const priorityWeight: Record<Priority, number> = {
   low: 1,
 };
 
-export function TasksView({ tasks, projects, members }: TasksViewProps) {
+export function TasksView({
+  tasks,
+  projects,
+  members,
+  referenceDate,
+}: TasksViewProps) {
   const searchParams = useSearchParams();
   const initialSearch = searchParams.get("search") ?? "";
   const initialProject = searchParams.get("project") ?? "all";
   const initialPriority = searchParams.get("priority") ?? "all";
+
+  const [mountedReferenceDate, setMountedReferenceDate] = useState<string | undefined>(referenceDate);
+
+  useEffect(() => {
+    if (!referenceDate) {
+      setMountedReferenceDate(new Date().toISOString().split("T")[0]);
+    }
+  }, [referenceDate]);
+
+  const activeReferenceDate = referenceDate ?? mountedReferenceDate;
 
   const [search, setSearch] = useState(initialSearch);
   const [projectFilter, setProjectFilter] = useState(initialProject);
@@ -173,7 +189,7 @@ export function TasksView({ tasks, projects, members }: TasksViewProps) {
               value={projectFilter}
               onChange={(e) => setProjectFilter(e.target.value)}
               className={cn(
-                "h-9 rounded-[4px] border border-line bg-canvas px-2.5 font-mono text-[11px] text-ink",
+                "h-9 rounded-[4px] border border-line bg-canvas px-2.5 text-[12px] text-ink",
                 focusRing,
               )}
               aria-label="Filter by project"
@@ -191,7 +207,7 @@ export function TasksView({ tasks, projects, members }: TasksViewProps) {
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
               className={cn(
-                "h-9 rounded-[4px] border border-line bg-canvas px-2.5 font-mono text-[11px] text-ink",
+                "h-9 rounded-[4px] border border-line bg-canvas px-2.5 text-[12px] text-ink",
                 focusRing,
               )}
               aria-label="Filter by status"
@@ -209,7 +225,7 @@ export function TasksView({ tasks, projects, members }: TasksViewProps) {
               value={priorityFilter}
               onChange={(e) => setPriorityFilter(e.target.value)}
               className={cn(
-                "h-9 rounded-[4px] border border-line bg-canvas px-2.5 font-mono text-[11px] text-ink",
+                "h-9 rounded-[4px] border border-line bg-canvas px-2.5 text-[12px] text-ink",
                 focusRing,
               )}
               aria-label="Filter by priority"
@@ -226,7 +242,7 @@ export function TasksView({ tasks, projects, members }: TasksViewProps) {
               value={assigneeFilter}
               onChange={(e) => setAssigneeFilter(e.target.value)}
               className={cn(
-                "h-9 rounded-[4px] border border-line bg-canvas px-2.5 font-mono text-[11px] text-ink",
+                "h-9 rounded-[4px] border border-line bg-canvas px-2.5 text-[12px] text-ink",
                 focusRing,
               )}
               aria-label="Filter by assignee"
@@ -246,7 +262,7 @@ export function TasksView({ tasks, projects, members }: TasksViewProps) {
                 type="button"
                 onClick={resetFilters}
                 className={cn(
-                  "flex h-9 items-center gap-1.5 rounded-[4px] border border-line bg-surface-elevated px-2.5 font-mono text-[11px] text-muted hover:text-ink",
+                  "flex h-9 items-center gap-1.5 rounded-[4px] border border-line bg-surface-elevated px-2.5 text-[12px] text-muted hover:text-ink",
                   focusRing,
                 )}
                 title="Reset all filters"
@@ -264,7 +280,7 @@ export function TasksView({ tasks, projects, members }: TasksViewProps) {
             Showing <strong className="text-ink">{filteredTasks.length}</strong> of{" "}
             {tasks.length} workspace tasks
           </span>
-          <span className="font-mono">
+          <span>
             Sorted by: {sortField} ({sortDirection})
           </span>
         </div>
@@ -296,7 +312,7 @@ export function TasksView({ tasks, projects, members }: TasksViewProps) {
               <thead className="border-b border-line bg-surface-elevated/60 text-muted">
                 <tr>
                   <th
-                    className="cursor-pointer px-4 py-3 font-mono text-[11px] font-normal hover:text-ink"
+                    className="cursor-pointer px-4 py-3 font-mono text-[11px] font-normal hover:text-ink min-w-[90px] whitespace-nowrap"
                     onClick={() => toggleSort("identifier")}
                   >
                     <div className="flex items-center gap-1">
@@ -305,7 +321,7 @@ export function TasksView({ tasks, projects, members }: TasksViewProps) {
                     </div>
                   </th>
                   <th
-                    className="cursor-pointer px-4 py-3 font-medium hover:text-ink"
+                    className="cursor-pointer px-4 py-3 font-medium hover:text-ink min-w-[220px]"
                     onClick={() => toggleSort("title")}
                   >
                     <div className="flex items-center gap-1">
@@ -313,9 +329,9 @@ export function TasksView({ tasks, projects, members }: TasksViewProps) {
                       <ArrowUpDown className="size-3" />
                     </div>
                   </th>
-                  <th className="px-4 py-3 font-medium">Project</th>
+                  <th className="px-4 py-3 font-medium min-w-[100px] whitespace-nowrap">Project</th>
                   <th
-                    className="cursor-pointer px-4 py-3 font-medium hover:text-ink"
+                    className="cursor-pointer px-4 py-3 font-medium hover:text-ink min-w-[100px] whitespace-nowrap"
                     onClick={() => toggleSort("priority")}
                   >
                     <div className="flex items-center gap-1">
@@ -324,7 +340,7 @@ export function TasksView({ tasks, projects, members }: TasksViewProps) {
                     </div>
                   </th>
                   <th
-                    className="cursor-pointer px-4 py-3 font-medium hover:text-ink"
+                    className="cursor-pointer px-4 py-3 font-medium hover:text-ink min-w-[110px] whitespace-nowrap"
                     onClick={() => toggleSort("status")}
                   >
                     <div className="flex items-center gap-1">
@@ -332,9 +348,9 @@ export function TasksView({ tasks, projects, members }: TasksViewProps) {
                       <ArrowUpDown className="size-3" />
                     </div>
                   </th>
-                  <th className="px-4 py-3 font-medium">Assignee</th>
+                  <th className="px-4 py-3 font-medium min-w-[140px] whitespace-nowrap">Assignee</th>
                   <th
-                    className="cursor-pointer px-4 py-3 text-right font-medium hover:text-ink"
+                    className="cursor-pointer px-4 py-3 text-right font-medium hover:text-ink min-w-[110px] whitespace-nowrap"
                     onClick={() => toggleSort("dueDate")}
                   >
                     <div className="flex items-center justify-end gap-1">
@@ -350,8 +366,8 @@ export function TasksView({ tasks, projects, members }: TasksViewProps) {
                   const assignee = task.assigneeId
                     ? memberMap.get(task.assigneeId)
                     : null;
-                  const isOverdue = isTaskOverdue(task);
-                  const daysOverdue = getDaysOverdue(task);
+                  const isOverdue = isTaskOverdue(task, activeReferenceDate);
+                  const daysOverdue = getDaysOverdue(task, activeReferenceDate);
 
                   return (
                     <tr
@@ -359,7 +375,7 @@ export function TasksView({ tasks, projects, members }: TasksViewProps) {
                       onClick={() => setSelectedTask(task)}
                       className="cursor-pointer transition-colors hover:bg-surface-elevated"
                     >
-                      <td className="px-4 py-3 font-mono text-[11px] text-muted">
+                      <td className="px-4 py-3 font-mono text-[11px] text-muted whitespace-nowrap">
                         {task.identifier}
                       </td>
                       <td className="px-4 py-3">
@@ -427,8 +443,11 @@ export function TasksView({ tasks, projects, members }: TasksViewProps) {
             ? memberMap.get(selectedTask.assigneeId)
             : null
         }
+        members={members}
+        referenceDate={activeReferenceDate}
         onClose={() => setSelectedTask(null)}
       />
     </div>
   );
 }
+
