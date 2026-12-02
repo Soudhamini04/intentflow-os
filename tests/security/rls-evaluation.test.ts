@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * IntentFlow OS · Phase 2 Security Integration & RLS Evaluation Suite
+ * IntentFlow OS · Phase 2 & Phase 3 Security Integration & RLS Evaluation Suite
  * SpectoV SNH'26 (Problem ID: SNH-WD-05)
  * ============================================================================
  *
@@ -18,7 +18,9 @@
  * are reported explicitly as UNEXECUTED (never fabricated as PASSED).
  */
 
+import { createHash } from "node:crypto";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import { createWorkflowApproval } from "../../lib/intent/approval.ts";
 
 export type TestStatus = "PASSED" | "FAILED" | "UNEXECUTED";
 
@@ -206,10 +208,10 @@ function buildAllUnexecuted(reason: string): SecurityEvaluationReport {
     unexecuted("SEC-17", "Least-Privilege Table DML Restrictions Enforced", "RLS", "Direct INSERT/DELETE on tasks and DML on projects/team_members are blocked.", reason),
     unexecuted("SEC-18", "Workflow Run & Step Mutations Restricted", "RLS", "Managers and members cannot directly write workflow_runs or workflow_steps.", reason),
     unexecuted("SEC-19", "Atomic Task Status Change Audit Logging", "AUDIT", "Updating task status records TASK_STATUS_UPDATED atomically with before/after diff.", reason),
-    unexecuted("SEC-20", "Phase 3 Readiness & Default-Locked Mutation Gate", "AUTH", "check_phase3_migration_ready reports pgcrypto readiness and default-disabled live mutations.", reason),
+    unexecuted("SEC-20", "Phase 3 Readiness & Approval Signature Enforcement", "AUTH", "check_phase3_migration_ready reports pgcrypto readiness and mandatory server approval signature enforcement.", reason),
     unexecuted("SEC-21", "Phase 3 Viewer Workflow Creation Blocked", "RLS", "Viewers are rejected by create_workflow_run RPC.", reason),
     unexecuted("SEC-22", "Phase 3 Mutating Workflow Signature & Gate Enforcement", "AUTH", "create_workflow_run rejects unconfirmed/unsigned mutating workflows.", reason),
-    unexecuted("SEC-23", "Phase 3 Step Recorder Mutation Bypass Blocked", "TRANSACTION", "record_workflow_step_result rejects marking mutating steps completed.", reason),
+    unexecuted("SEC-23", "Phase 3 Step Recorder Mutation Bypass Blocked", "TRANSACTION", "record_workflow_step_result rejects falsely marking a pending mutating step completed without mutating task state.", reason),
   ];
 
   return {
@@ -481,7 +483,7 @@ export async function runSecurityEvaluation(): Promise<SecurityEvaluationReport>
           "Manager Task Reassignment",
           "RLS",
           "Managers can reassign tasks within capacity.",
-          "No unassigned active task or available developer with remaining capacity found.",
+          `Missing fixture without altering assigned tasks: found ${unassignedActiveTasks.length} unassigned active task(s) and ${availableEligible ? "1+" : "0"} available developer(s) with remaining capacity.`,
         ),
       );
     } else {
@@ -622,7 +624,7 @@ export async function runSecurityEvaluation(): Promise<SecurityEvaluationReport>
 
       if (!targetDev) {
         results.push(
-          unexecuted("SEC-10", "Assignment Beyond Maximum Capacity Blocked", "TRANSACTION", "Rejects capacity overflow.", "No available assignable developer found."),
+          unexecuted("SEC-10", "Assignment Beyond Maximum Capacity Blocked", "TRANSACTION", "reassign_task rejects assignment exceeding max_capacity.", "No available assignable developer found."),
           unexecuted("SEC-16", "Reopening Completed Task Capacity & Availability Enforcement", "TRANSACTION", "Reopening completed task enforces availability and capacity.", "No available assignable developer found."),
         );
       } else {
@@ -681,7 +683,7 @@ export async function runSecurityEvaluation(): Promise<SecurityEvaluationReport>
                 "Reopening Completed Task Capacity & Availability Enforcement",
                 "TRANSACTION",
                 "Reopening completed task enforces availability and capacity.",
-                "Insufficient unassigned tasks to saturate capacity cleanly.",
+                "Insufficient unassigned active tasks to saturate capacity cleanly and no completed task with non-available assignee found.",
               ),
             );
           }
@@ -1405,9 +1407,9 @@ export async function runSecurityEvaluation(): Promise<SecurityEvaluationReport>
       managerAuth.skipReason ??
       "EVAL_MANAGER_EMAIL/PASSWORD not configured.";
     results.push(
-      unexecuted("SEC-20", "Phase 3 Readiness & Default-Locked Mutation Gate", "AUTH", "check_phase3_migration_ready reports pgcrypto readiness and default-disabled live mutations.", reason),
+      unexecuted("SEC-20", "Phase 3 Readiness & Approval Signature Enforcement", "AUTH", "check_phase3_migration_ready reports pgcrypto readiness and mandatory server approval signature enforcement.", reason),
       unexecuted("SEC-22", "Phase 3 Mutating Workflow Signature & Gate Enforcement", "AUTH", "create_workflow_run rejects unconfirmed/unsigned mutating workflows.", reason),
-      unexecuted("SEC-23", "Phase 3 Step Recorder Mutation Bypass Blocked", "TRANSACTION", "record_workflow_step_result rejects marking mutating steps completed.", reason),
+      unexecuted("SEC-23", "Phase 3 Step Recorder Mutation Bypass Blocked", "TRANSACTION", "record_workflow_step_result rejects falsely marking a pending mutating step completed without mutating task state.", reason),
     );
   } else {
     const { data: readyData, error: readyErr } = await manager.client.rpc(
@@ -1418,16 +1420,18 @@ export async function runSecurityEvaluation(): Promise<SecurityEvaluationReport>
         ? `Phase 3 migration not applied or RPC unavailable: ${readyErr.message}`
         : "check_phase3_migration_ready returned no data.";
       results.push(
-        unexecuted("SEC-20", "Phase 3 Readiness & Default-Locked Mutation Gate", "AUTH", "check_phase3_migration_ready reports pgcrypto readiness and default-disabled live mutations.", notAppliedReason),
+        unexecuted("SEC-20", "Phase 3 Readiness & Approval Signature Enforcement", "AUTH", "check_phase3_migration_ready reports pgcrypto readiness and mandatory server approval signature enforcement.", notAppliedReason),
         unexecuted("SEC-22", "Phase 3 Mutating Workflow Signature & Gate Enforcement", "AUTH", "create_workflow_run rejects unconfirmed/unsigned mutating workflows.", notAppliedReason),
-        unexecuted("SEC-23", "Phase 3 Step Recorder Mutation Bypass Blocked", "TRANSACTION", "record_workflow_step_result rejects marking mutating steps completed.", notAppliedReason),
+        unexecuted("SEC-23", "Phase 3 Step Recorder Mutation Bypass Blocked", "TRANSACTION", "record_workflow_step_result rejects falsely marking a pending mutating step completed without mutating task state.", notAppliedReason),
       );
     } else {
       const readyObj = readyData as {
         ready?: boolean;
         version?: string;
         pgcrypto_ready?: boolean;
+        db_mutations_enabled?: boolean;
         require_server_approval_signature?: boolean;
+        approval_secret_configured?: boolean;
       };
       if (
         readyObj.ready === true &&
@@ -1438,19 +1442,19 @@ export async function runSecurityEvaluation(): Promise<SecurityEvaluationReport>
         results.push(
           passed(
             "SEC-20",
-            "Phase 3 Readiness & Default-Locked Mutation Gate",
+            "Phase 3 Readiness & Approval Signature Enforcement",
             "AUTH",
-            "check_phase3_migration_ready reports pgcrypto readiness and signature enforcement.",
-            `Verified version=${readyObj.version}, pgcrypto_ready=true, require_server_approval_signature=true.`,
+            "check_phase3_migration_ready reports pgcrypto readiness and mandatory server approval signature enforcement.",
+            `Verified version=${readyObj.version}, pgcrypto_ready=true, require_server_approval_signature=true, db_mutations_enabled=${Boolean(readyObj.db_mutations_enabled)}, approval_secret_configured=${Boolean(readyObj.approval_secret_configured)}.`,
           ),
         );
       } else {
         results.push(
           failed(
             "SEC-20",
-            "Phase 3 Readiness & Default-Locked Mutation Gate",
+            "Phase 3 Readiness & Approval Signature Enforcement",
             "AUTH",
-            "check_phase3_migration_ready reports pgcrypto readiness and signature enforcement.",
+            "check_phase3_migration_ready reports pgcrypto readiness and mandatory server approval signature enforcement.",
             `Unexpected readiness payload: ${JSON.stringify(readyObj)}`,
           ),
         );
@@ -1504,7 +1508,7 @@ export async function runSecurityEvaluation(): Promise<SecurityEvaluationReport>
             "SEC-22",
             "Phase 3 Mutating Workflow Signature & Gate Enforcement",
             "AUTH",
-            "create_workflow_run rejects unsigned mutating workflows.",
+            "create_workflow_run rejects unconfirmed/unsigned mutating workflows.",
             `Rejected as expected: ${unsignedErr.message}`,
           ),
         );
@@ -1514,22 +1518,321 @@ export async function runSecurityEvaluation(): Promise<SecurityEvaluationReport>
             "SEC-22",
             "Phase 3 Mutating Workflow Signature & Gate Enforcement",
             "AUTH",
-            "create_workflow_run rejects unsigned mutating workflows.",
+            "create_workflow_run rejects unconfirmed/unsigned mutating workflows.",
             "Unsigned mutating create_workflow_run succeeded unexpectedly.",
           ),
         );
       }
 
       // SEC-23: Fake mutation verification via record_workflow_step_result
-      results.push(
-        unexecuted(
-          "SEC-23",
-          "Phase 3 Step Recorder Mutation Bypass Blocked",
-          "TRANSACTION",
-          "record_workflow_step_result rejects marking mutating steps completed.",
-          "Skipped creating live mutating run while live AI mutations remain disabled.",
-        ),
-      );
+      {
+        const sec23Expected =
+          "record_workflow_step_result rejects falsely marking a pending mutating step completed without mutating task state.";
+        const approvalSecret = process.env.WORKFLOW_APPROVAL_SECRET;
+
+        if (readyObj.db_mutations_enabled !== true) {
+          results.push(
+            unexecuted(
+              "SEC-23",
+              "Phase 3 Step Recorder Mutation Bypass Blocked",
+              "TRANSACTION",
+              sec23Expected,
+              "Database runtime config live_ai_mutations_enabled is false (MUTATION_GATE_LOCKED); cannot create signed mutating workflow run.",
+            ),
+          );
+        } else if (
+          readyObj.approval_secret_configured !== true ||
+          !approvalSecret ||
+          approvalSecret.length < 32
+        ) {
+          results.push(
+            unexecuted(
+              "SEC-23",
+              "Phase 3 Step Recorder Mutation Bypass Blocked",
+              "TRANSACTION",
+              sec23Expected,
+              "Server approval secret is not configured (>= 32 chars in DB config and WORKFLOW_APPROVAL_SECRET env).",
+            ),
+          );
+        } else {
+          const [{ data: sec23Tasks, error: sec23TaskErr }, { data: sec23Members, error: sec23MemberErr }] =
+            await Promise.all([
+              manager.client
+                .from("tasks")
+                .select("id, identifier, status, assignee_id, updated_at")
+                .order("identifier", { ascending: true }),
+              manager.client
+                .from("team_members_with_workload")
+                .select("id, name, availability, max_capacity, current_workload, is_assignable")
+                .order("name", { ascending: true }),
+            ]);
+
+          const targetTask =
+            (sec23Tasks ?? []).find((t) => t.status !== "completed") ??
+            (sec23Tasks ?? [])[0];
+          const targetAssignee =
+            (sec23Members ?? []).find(
+              (m) =>
+                m.availability === "available" &&
+                m.is_assignable === true &&
+                (m.current_workload ?? 0) < m.max_capacity &&
+                m.id !== targetTask?.assignee_id,
+            ) ??
+            (sec23Members ?? []).find(
+              (m) =>
+                m.availability === "available" &&
+                m.is_assignable === true &&
+                m.id !== targetTask?.assignee_id,
+            ) ??
+            (sec23Members ?? []).find((m) => m.id !== targetTask?.assignee_id) ??
+            (sec23Members ?? [])[0];
+
+          if (sec23TaskErr || sec23MemberErr || !targetTask || !targetAssignee) {
+            results.push(
+              unexecuted(
+                "SEC-23",
+                "Phase 3 Step Recorder Mutation Bypass Blocked",
+                "TRANSACTION",
+                sec23Expected,
+                sec23TaskErr?.message ??
+                  sec23MemberErr?.message ??
+                  "Missing task or team member fixture to construct valid mutating test workflow.",
+              ),
+            );
+          } else {
+            const actionId =
+              targetTask.assignee_id === null ? "assign_task" : "reassign_task";
+            const sec23Steps = [
+              {
+                step_order: 1,
+                action_id: "query_tasks",
+                action_name: "Query Workspace Tasks",
+                input_payload: {},
+              },
+              {
+                step_order: 2,
+                action_id: "inspect_team_capacity",
+                action_name: "Inspect Developer Capacity",
+                input_payload: {},
+              },
+              {
+                step_order: 3,
+                action_id: actionId,
+                action_name:
+                  actionId === "reassign_task" ? "Reassign Task" : "Assign Task",
+                input_payload: {
+                  taskId: targetTask.id,
+                  taskIdentifier: targetTask.identifier,
+                  newAssigneeId: targetAssignee.id,
+                  expectedUpdatedAt: targetTask.updated_at,
+                },
+              },
+              {
+                step_order: 4,
+                action_id: "verify_workflow_outcomes",
+                action_name: "Verify Outcomes",
+                input_payload: {},
+              },
+            ];
+
+            const snapshotDigest = createHash("sha256")
+              .update(
+                `sec23:${targetTask.id}:${targetTask.updated_at}:${targetAssignee.id}`,
+              )
+              .digest("hex");
+
+            const approval = createWorkflowApproval(
+              manager.userId,
+              snapshotDigest,
+              sec23Steps,
+            );
+
+            let createdRunId: string | null = null;
+            let createdRunNumber: number | null = null;
+            let finalized = false;
+
+            try {
+              const { data: runData, error: runErr } = await manager.client.rpc(
+                "create_workflow_run",
+                {
+                  p_objective:
+                    "Security eval SEC-23 step recorder mutation bypass verification",
+                  p_parsed_intent: { kind: "security_eval", testId: "SEC-23" },
+                  p_plan_summary: { kind: "security_eval", testId: "SEC-23" },
+                  p_snapshot_digest: snapshotDigest,
+                  p_requires_confirmation: true,
+                  p_confirmed: true,
+                  ...approval,
+                  p_steps: sec23Steps,
+                },
+              );
+
+              const runObj = (runData ?? {}) as {
+                run_id?: string;
+                run_number?: number;
+              };
+              if (runErr || !runObj.run_id) {
+                results.push(
+                  failed(
+                    "SEC-23",
+                    "Phase 3 Step Recorder Mutation Bypass Blocked",
+                    "TRANSACTION",
+                    sec23Expected,
+                    `Failed to create signed test workflow: ${runErr?.message ?? "No run_id returned"}`,
+                  ),
+                );
+              } else {
+                createdRunId = runObj.run_id;
+                createdRunNumber = runObj.run_number ?? null;
+
+                const { error: step1Err } = await manager.client.rpc(
+                  "record_workflow_step_result",
+                  {
+                    p_run_id: createdRunId,
+                    p_step_order: 1,
+                    p_status: "completed",
+                    p_output_payload: { taskCount: sec23Tasks?.length ?? 0 },
+                  },
+                );
+                const { error: step2Err } = await manager.client.rpc(
+                  "record_workflow_step_result",
+                  {
+                    p_run_id: createdRunId,
+                    p_step_order: 2,
+                    p_status: "completed",
+                    p_output_payload: { memberCount: sec23Members?.length ?? 0 },
+                  },
+                );
+
+                if (step1Err || step2Err) {
+                  results.push(
+                    failed(
+                      "SEC-23",
+                      "Phase 3 Step Recorder Mutation Bypass Blocked",
+                      "TRANSACTION",
+                      sec23Expected,
+                      `Failed completing prerequisite steps: ${step1Err?.message ?? step2Err?.message}`,
+                    ),
+                  );
+                } else {
+                  const { error: bypassErr } = await manager.client.rpc(
+                    "record_workflow_step_result",
+                    {
+                      p_run_id: createdRunId,
+                      p_step_order: 3,
+                      p_status: "completed",
+                      p_output_payload: {
+                        spoofed: true,
+                        taskId: targetTask.id,
+                        newAssigneeId: targetAssignee.id,
+                      },
+                      p_verification_result: {
+                        trusted_source: "db_post_mutation_query",
+                        verified: true,
+                      },
+                    },
+                  );
+
+                  const [{ data: stepAfter }, { data: taskAfter }] =
+                    await Promise.all([
+                      manager.client
+                        .from("workflow_steps")
+                        .select("status")
+                        .eq("run_id", createdRunId)
+                        .eq("step_order", 3)
+                        .single(),
+                      manager.client
+                        .from("tasks")
+                        .select("assignee_id, status, updated_at")
+                        .eq("id", targetTask.id)
+                        .single(),
+                    ]);
+
+                  const { data: finalizeData, error: finalizeErr } =
+                    await manager.client.rpc("finalize_workflow_run", {
+                      p_run_id: createdRunId,
+                      p_status: "cancelled",
+                      p_verification_report: {
+                        summaryLines: [
+                          "SEC-23 verified FORBIDDEN_MUTATION_BYPASS; cancelled prior to mutation execution.",
+                        ],
+                      },
+                      p_error_message:
+                        "SEC-23 test workflow safely cancelled without executing mutation.",
+                    });
+                  finalized = !finalizeErr;
+
+                  const finalizeObj = (finalizeData ?? {}) as {
+                    success?: boolean;
+                    status?: string;
+                    verification_report?: {
+                      committed_mutating_steps?: number;
+                      verified_mutating_steps?: number;
+                    };
+                  };
+
+                  const taskUnchanged =
+                    taskAfter?.assignee_id === targetTask.assignee_id &&
+                    taskAfter?.status === targetTask.status &&
+                    taskAfter?.updated_at === targetTask.updated_at;
+
+                  const bypassRejected = Boolean(
+                    bypassErr &&
+                      bypassErr.message.includes("FORBIDDEN_MUTATION_BYPASS"),
+                  );
+                  const stepRemainedPending = stepAfter?.status === "pending";
+                  const safelyCancelled =
+                    !finalizeErr &&
+                    finalizeObj.success === true &&
+                    finalizeObj.status === "cancelled" &&
+                    finalizeObj.verification_report?.committed_mutating_steps ===
+                      0 &&
+                    finalizeObj.verification_report?.verified_mutating_steps ===
+                      0;
+
+                  if (
+                    bypassRejected &&
+                    stepRemainedPending &&
+                    taskUnchanged &&
+                    safelyCancelled
+                  ) {
+                    results.push(
+                      passed(
+                        "SEC-23",
+                        "Phase 3 Step Recorder Mutation Bypass Blocked",
+                        "TRANSACTION",
+                        sec23Expected,
+                        `Run #${createdRunNumber ?? "?"} rejected spoofed step 3 completion (${bypassErr!.message}), step 3 remained pending, ${targetTask.identifier} stayed unchanged, and run was safely cancelled with 0 committed mutations.`,
+                      ),
+                    );
+                  } else {
+                    results.push(
+                      failed(
+                        "SEC-23",
+                        "Phase 3 Step Recorder Mutation Bypass Blocked",
+                        "TRANSACTION",
+                        sec23Expected,
+                        `bypassErr=${bypassErr?.message ?? "NONE"}, stepStatus=${stepAfter?.status ?? "unknown"}, taskUnchanged=${String(taskUnchanged)}, finalizeErr=${finalizeErr?.message ?? "NONE"}, finalStatus=${finalizeObj.status ?? "unknown"}`,
+                      ),
+                    );
+                  }
+                }
+              }
+            } finally {
+              if (createdRunId && !finalized) {
+                await manager.client.rpc("finalize_workflow_run", {
+                  p_run_id: createdRunId,
+                  p_status: "cancelled",
+                  p_verification_report: {
+                    summaryLines: ["SEC-23 cleanup cancellation."],
+                  },
+                  p_error_message: "SEC-23 cleanup cancellation.",
+                });
+              }
+            }
+          }
+        }
+      }
     }
   }
 

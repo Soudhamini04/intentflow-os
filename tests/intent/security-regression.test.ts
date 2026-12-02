@@ -1212,6 +1212,11 @@ test("[MOCKED UNIT] Phase 4 Recovery: detects snapshot drift, material plan chan
   assert.equal(replan.requiresUserConfirmation, true);
   assert.equal(replan.planComparison?.materiallyChanged, true);
   assert.ok((replan.planComparison?.changedTargets.length ?? 0) > 0);
+  assert.deepEqual(
+    compareWorkflowPlans(prevPlan, replan.nextPlan!),
+    replan.planComparison,
+  );
+  assert.equal(compareWorkflowPlans(prevPlan, prevPlan).materiallyChanged, false);
   // Marcus Chen (2/4 -> 4/4) takes both unassigned tasks safely without assigning Elena
   assert.equal(
     replan.nextPlan?.plannedAssignments.every(

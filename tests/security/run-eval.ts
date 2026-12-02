@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { runSecurityEvaluation } from "./rls-evaluation.test.ts";
+import { createJiti } from "jiti";
+import type { SecurityEvaluationReport } from "./rls-evaluation.test.ts";
 
 type StaticCheck = {
   id: string;
@@ -317,8 +318,21 @@ function runStaticSqlVerification(): StaticCheck[] {
 async function main() {
   loadLocalEnvIfPresent();
 
+  const jiti = createJiti(import.meta.url, {
+    alias: {
+      "@": process.cwd(),
+      "server-only": path.join(
+        process.cwd(),
+        "tests/intent/server-only-stub.cjs",
+      ),
+    },
+  });
+  const { runSecurityEvaluation } = await jiti.import<{
+    runSecurityEvaluation: () => Promise<SecurityEvaluationReport>;
+  }>(path.join(process.cwd(), "tests/security/rls-evaluation.test.ts"));
+
   console.log("================================================================================");
-  console.log("IntentFlow OS · Phase 2 Static SQL & Live Security Integration Evaluation");
+  console.log("IntentFlow OS · Phase 2 & Phase 3 Static SQL & Live Security Integration Evaluation");
   console.log("SpectoV SNH'26 (Problem ID: SNH-WD-05)");
   console.log("================================================================================\n");
 
