@@ -23,6 +23,9 @@
 
 BEGIN;
 
+-- Ensure pgcrypto extension is enabled (available in public or extensions schema on Supabase)
+CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+
 -- ----------------------------------------------------------------------------
 -- 1. INCREMENTAL WORKFLOW SCHEMA & INTERNAL RUNTIME CONFIG TABLES
 -- ----------------------------------------------------------------------------
@@ -123,23 +126,34 @@ RETURNS JSONB
 LANGUAGE plpgsql
 STABLE
 SECURITY DEFINER
-SET search_path = pg_catalog, public, pg_temp
+SET search_path = pg_catalog, public, extensions, pg_temp
 AS $$
 DECLARE
   v_cfg RECORD;
+  v_pgcrypto_ready BOOLEAN := false;
 BEGIN
+  BEGIN
+    v_pgcrypto_ready := (
+      digest('phase3_probe'::text, 'sha256'::text) IS NOT NULL AND
+      hmac('phase3_probe'::text, 'phase3_probe_secret'::text, 'sha256'::text) IS NOT NULL
+    );
+  EXCEPTION WHEN OTHERS THEN
+    v_pgcrypto_ready := false;
+  END;
+
   SELECT
     live_ai_mutations_enabled,
     require_server_approval_signature,
-    (approval_hmac_secret IS NOT NULL AND length(approval_hmac_secret) >= 16) AS has_secret
+    (approval_hmac_secret IS NOT NULL AND length(approval_hmac_secret) >= 32) AS has_secret
   INTO v_cfg
   FROM public.workflow_runtime_config
   WHERE id = true;
 
   RETURN jsonb_build_object(
-    'ready', true,
+    'ready', v_pgcrypto_ready,
     'version', '20261201_phase3_workflow_rpcs_v2',
     'workflow_rpcs', true,
+    'pgcrypto_ready', v_pgcrypto_ready,
     'db_mutations_enabled', COALESCE(v_cfg.live_ai_mutations_enabled, false),
     'require_server_approval_signature', COALESCE(v_cfg.require_server_approval_signature, true),
     'approval_secret_configured', COALESCE(v_cfg.has_secret, false)
@@ -189,6 +203,7 @@ DECLARE
   v_has_mutation BOOLEAN := false;
   v_has_query_tasks BOOLEAN := false;
   v_has_capacity_inspect BOOLEAN := false;
+  v_has_overload_check BOOLEAN := false;
   v_last_mutation_order INTEGER := 0;
   v_verify_order INTEGER := 0;
   v_report_order INTEGER := 0;
@@ -274,9 +289,23 @@ BEGIN
     END IF;
 
     IF v_action_id = 'query_tasks' THEN
+      IF v_has_query_tasks THEN
+        RAISE EXCEPTION 'Duplicate query_tasks step at step %', v_step_order;
+      END IF;
       v_has_query_tasks := true;
     ELSIF v_action_id = 'inspect_team_capacity' THEN
+      IF v_has_capacity_inspect THEN
+        RAISE EXCEPTION 'Duplicate inspect_team_capacity step at step %', v_step_order;
+      END IF;
       v_has_capacity_inspect := true;
+    ELSIF v_action_id = 'check_overloaded_members' THEN
+      IF NOT v_has_capacity_inspect THEN
+        RAISE EXCEPTION 'Step % (check_overloaded_members) requires inspect_team_capacity prerequisite', v_step_order;
+      END IF;
+      IF v_has_overload_check THEN
+        RAISE EXCEPTION 'Duplicate check_overloaded_members step at step %', v_step_order;
+      END IF;
+      v_has_overload_check := true;
     ELSIF v_action_id IN ('assign_task', 'reassign_task') THEN
       IF NOT v_has_query_tasks OR NOT v_has_capacity_inspect THEN
         RAISE EXCEPTION 'Step % (%) requires query_tasks and inspect_team_capacity prerequisites', v_step_order, v_action_id;
@@ -310,8 +339,20 @@ BEGIN
       v_has_mutation := true;
       v_last_mutation_order := v_step_order;
     ELSIF v_action_id = 'verify_workflow_outcomes' THEN
+      IF NOT v_has_query_tasks THEN
+        RAISE EXCEPTION 'Step % (verify_workflow_outcomes) requires query_tasks prerequisite', v_step_order;
+      END IF;
+      IF v_verify_order > 0 THEN
+        RAISE EXCEPTION 'Duplicate verify_workflow_outcomes step at step %', v_step_order;
+      END IF;
       v_verify_order := v_step_order;
     ELSIF v_action_id = 'generate_verified_report' THEN
+      IF NOT v_has_query_tasks AND NOT v_has_capacity_inspect THEN
+        RAISE EXCEPTION 'Step % (generate_verified_report) requires query_tasks or inspect_team_capacity prerequisite', v_step_order;
+      END IF;
+      IF v_report_order > 0 THEN
+        RAISE EXCEPTION 'Duplicate generate_verified_report step at step %', v_step_order;
+      END IF;
       v_report_order := v_step_order;
     END IF;
   END LOOP;
@@ -355,8 +396,8 @@ BEGIN
     END IF;
 
     IF COALESCE(v_cfg.require_server_approval_signature, true) THEN
-      IF v_cfg.approval_hmac_secret IS NULL OR length(v_cfg.approval_hmac_secret) < 16 THEN
-        RAISE EXCEPTION 'SERVER_APPROVAL_UNCONFIGURED: Database approval_hmac_secret is not configured';
+      IF v_cfg.approval_hmac_secret IS NULL OR length(v_cfg.approval_hmac_secret) < 32 THEN
+        RAISE EXCEPTION 'SERVER_APPROVAL_UNCONFIGURED: Database approval_hmac_secret must be at least 32 characters';
       END IF;
 
       IF p_confirmation_nonce IS NULL OR length(btrim(p_confirmation_nonce)) < 12 OR
@@ -371,7 +412,7 @@ BEGIN
 
       v_signing_payload := v_user_id::text || '|' || v_canonical_digest || '|' ||
         p_snapshot_digest || '|' || p_confirmation_nonce || '|' ||
-        extract(epoch FROM p_approval_expires_at)::bigint::text;
+        floor(extract(epoch FROM p_approval_expires_at))::bigint::text;
 
       v_expected_hmac := encode(
         hmac(v_signing_payload, v_cfg.approval_hmac_secret, 'sha256'),
@@ -513,6 +554,7 @@ DECLARE
   v_task RECORD;
   v_reassign_result JSONB;
   v_verified_task RECORD;
+  v_verified_member RECORD;
   v_audit_exists BOOLEAN := false;
   v_verification JSONB;
 BEGIN
@@ -623,10 +665,29 @@ BEGIN
   -- Delegate assignment to hardened Phase 2 transactional RPC
   v_reassign_result := public.reassign_task(p_task_id, p_new_assignee_id);
 
-  -- Verify persisted assignment and audit event inside the same transaction before recording success
+  IF v_reassign_result IS NULL OR (v_reassign_result->>'success')::boolean IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'POST_MUTATION_VERIFICATION_FAILED: reassign_task did not return success for task %', v_task.identifier;
+  END IF;
+
+  -- Verify persisted assignment, member capacity/availability, and audit event inside the same transaction
   SELECT id, assignee_id, updated_at INTO v_verified_task
   FROM public.tasks
   WHERE id = p_task_id;
+
+  IF NOT FOUND OR v_verified_task.assignee_id IS DISTINCT FROM p_new_assignee_id THEN
+    RAISE EXCEPTION 'POST_MUTATION_VERIFICATION_FAILED: Persisted assignee could not be verified for task %', v_task.identifier;
+  END IF;
+
+  SELECT id, availability, is_assignable, max_capacity, current_workload INTO v_verified_member
+  FROM public.team_members_with_workload
+  WHERE id = p_new_assignee_id;
+
+  IF NOT FOUND OR
+     v_verified_member.availability IS DISTINCT FROM 'available' OR
+     v_verified_member.is_assignable IS DISTINCT FROM true OR
+     v_verified_member.current_workload > v_verified_member.max_capacity THEN
+    RAISE EXCEPTION 'POST_MUTATION_VERIFICATION_FAILED: Target developer capacity or availability invariant failed for task %', v_task.identifier;
+  END IF;
 
   SELECT EXISTS (
     SELECT 1 FROM public.audit_logs
@@ -634,8 +695,8 @@ BEGIN
       AND action_type = 'TASK_REASSIGNED'
   ) INTO v_audit_exists;
 
-  IF NOT FOUND OR v_verified_task.assignee_id IS DISTINCT FROM p_new_assignee_id OR NOT v_audit_exists THEN
-    RAISE EXCEPTION 'POST_MUTATION_VERIFICATION_FAILED: Persisted assignee or audit log could not be verified for task %', v_task.identifier;
+  IF NOT v_audit_exists THEN
+    RAISE EXCEPTION 'POST_MUTATION_VERIFICATION_FAILED: Atomic TASK_REASSIGNED audit log could not be verified for task %', v_task.identifier;
   END IF;
 
   v_verification := jsonb_build_object(
@@ -645,6 +706,8 @@ BEGIN
     'identifier', v_task.identifier,
     'persisted_assignee_id', v_verified_task.assignee_id,
     'persisted_updated_at', v_verified_task.updated_at,
+    'member_workload_after', v_verified_member.current_workload,
+    'member_max_capacity', v_verified_member.max_capacity,
     'audit_event_id', v_reassign_result->'audit_event_id'
   );
 
@@ -691,13 +754,14 @@ DECLARE
   v_planned_expected_ts TIMESTAMPTZ;
   v_task RECORD;
   v_verified_task RECORD;
+  v_audit_id UUID;
   v_verification JSONB;
 BEGIN
   v_user_id := auth.uid();
   v_role := public.app_current_user_role();
   v_member_id := public.app_current_user_team_member_id();
 
-  IF v_user_id IS NULL OR NOT public.app_has_active_profile() OR v_role NOT IN ('manager', 'member') THEN
+  IF v_user_id IS NULL OR NOT public.app_has_active_profile() OR v_role IS NULL OR v_role NOT IN ('manager', 'member') THEN
     RAISE EXCEPTION 'Unauthorized workflow status update';
   END IF;
 
@@ -706,8 +770,8 @@ BEGIN
     RAISE EXCEPTION 'MUTATION_GATE_LOCKED: Live AI workflow mutations are disabled in database runtime config';
   END IF;
 
-  IF p_expected_updated_at IS NULL THEN
-    RAISE EXCEPTION 'STALE_STATE: Non-null expected_updated_at is required';
+  IF p_task_id IS NULL OR p_new_status IS NULL OR p_expected_updated_at IS NULL THEN
+    RAISE EXCEPTION 'STALE_STATE: Non-null task_id, new_status, and expected_updated_at are required';
   END IF;
 
   SELECT * INTO v_run FROM public.workflow_runs WHERE id = p_run_id FOR UPDATE;
@@ -719,8 +783,11 @@ BEGIN
     RAISE EXCEPTION 'Workflow run ownership/approval mismatch';
   END IF;
 
-  IF v_run.status IS DISTINCT FROM 'running' OR v_run.confirmed_at IS NULL THEN
-    RAISE EXCEPTION 'Workflow run is not running and confirmed';
+  IF v_run.status IS DISTINCT FROM 'running' OR
+     v_run.requires_confirmation IS DISTINCT FROM true OR
+     v_run.confirmed_at IS NULL OR
+     v_run.plan_digest IS NULL THEN
+    RAISE EXCEPTION 'CONFIRMATION_REQUIRED: Workflow run is not running, confirmed, and bound to a plan digest';
   END IF;
 
   SELECT * INTO v_step
@@ -729,11 +796,11 @@ BEGIN
   FOR UPDATE;
 
   IF NOT FOUND OR v_step.status IS DISTINCT FROM 'pending' THEN
-    RAISE EXCEPTION 'Workflow step % is missing or not pending', p_step_order;
+    RAISE EXCEPTION 'DUPLICATE_OR_INVALID_STEP: Workflow step % is missing or not pending', p_step_order;
   END IF;
 
   IF v_step.action_id IS DISTINCT FROM 'update_task_status' THEN
-    RAISE EXCEPTION 'Step % is not an update_task_status action', p_step_order;
+    RAISE EXCEPTION 'INVALID_STEP_ACTION: Step % is not an update_task_status action', p_step_order;
   END IF;
 
   SELECT COUNT(*) INTO v_incomplete_prereq
@@ -744,9 +811,17 @@ BEGIN
     RAISE EXCEPTION 'OUT_OF_ORDER_EXECUTION: Prerequisite steps before step % are incomplete', p_step_order;
   END IF;
 
-  v_planned_task_id := (v_step.input_payload->>'taskId')::uuid;
-  v_planned_status := (v_step.input_payload->>'newStatus')::public.task_status;
-  v_planned_expected_ts := (v_step.input_payload->>'expectedUpdatedAt')::timestamptz;
+  BEGIN
+    v_planned_task_id := (v_step.input_payload->>'taskId')::uuid;
+    v_planned_status := (v_step.input_payload->>'newStatus')::public.task_status;
+    v_planned_expected_ts := (v_step.input_payload->>'expectedUpdatedAt')::timestamptz;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE EXCEPTION 'Stored step payload contains malformed status update identifiers';
+  END;
+
+  IF v_planned_task_id IS NULL OR v_planned_status IS NULL OR v_planned_expected_ts IS NULL THEN
+    RAISE EXCEPTION 'Stored step payload lacks required taskId, newStatus, or expectedUpdatedAt';
+  END IF;
 
   IF p_task_id IS DISTINCT FROM v_planned_task_id OR
      p_new_status IS DISTINCT FROM v_planned_status OR
@@ -764,7 +839,12 @@ BEGIN
   END IF;
 
   IF v_task.updated_at IS DISTINCT FROM p_expected_updated_at THEN
-    RAISE EXCEPTION 'STALE_STATE: Task % was modified since planning', v_task.identifier;
+    RAISE EXCEPTION 'STALE_STATE: Task % was modified since planning (expected %, actual %)',
+      v_task.identifier, p_expected_updated_at, v_task.updated_at;
+  END IF;
+
+  IF v_task.status = p_new_status THEN
+    RAISE EXCEPTION 'NOOP_STATUS_UPDATE: Task % already has status %', v_task.identifier, p_new_status;
   END IF;
 
   UPDATE public.tasks
@@ -772,8 +852,23 @@ BEGIN
   WHERE id = p_task_id;
 
   SELECT id, status, updated_at INTO v_verified_task FROM public.tasks WHERE id = p_task_id;
-  IF v_verified_task.status IS DISTINCT FROM p_new_status THEN
+  IF NOT FOUND OR v_verified_task.status IS DISTINCT FROM p_new_status THEN
     RAISE EXCEPTION 'POST_MUTATION_VERIFICATION_FAILED: Status update did not persist';
+  END IF;
+
+  SELECT id INTO v_audit_id
+  FROM public.audit_logs
+  WHERE actor_id = v_user_id
+    AND action_type = 'TASK_STATUS_UPDATED'
+    AND target_id = v_task.identifier
+    AND payload_diff->>'task_id' = p_task_id::text
+    AND payload_diff->>'new_status' = p_new_status::text
+    AND timestamp >= pg_catalog.now()
+  ORDER BY timestamp DESC
+  LIMIT 1;
+
+  IF v_audit_id IS NULL THEN
+    RAISE EXCEPTION 'POST_MUTATION_VERIFICATION_FAILED: Atomic TASK_STATUS_UPDATED audit log could not be verified for task %', v_task.identifier;
   END IF;
 
   v_verification := jsonb_build_object(
@@ -781,18 +876,33 @@ BEGIN
     'verified', true,
     'task_id', p_task_id,
     'identifier', v_task.identifier,
+    'previous_status', v_task.status,
     'persisted_status', v_verified_task.status,
-    'persisted_updated_at', v_verified_task.updated_at
+    'persisted_updated_at', v_verified_task.updated_at,
+    'audit_event_id', v_audit_id
   );
 
   UPDATE public.workflow_steps
   SET status = 'completed',
-      output_payload = jsonb_build_object('id', p_task_id, 'status', v_verified_task.status),
+      output_payload = jsonb_build_object(
+        'id', p_task_id,
+        'identifier', v_task.identifier,
+        'previous_status', v_task.status,
+        'status', v_verified_task.status,
+        'audit_event_id', v_audit_id
+      ),
       verification_result = v_verification,
       executed_at = pg_catalog.now()
   WHERE id = v_step.id;
 
-  RETURN jsonb_build_object('success', true, 'task_id', p_task_id, 'status', v_verified_task.status, 'verification', v_verification);
+  RETURN jsonb_build_object(
+    'success', true,
+    'task_id', p_task_id,
+    'identifier', v_task.identifier,
+    'status', v_verified_task.status,
+    'audit_event_id', v_audit_id,
+    'verification', v_verification
+  );
 END;
 $$;
 
@@ -827,6 +937,8 @@ DECLARE
   v_live_member RECORD;
   v_unverified_mutations INTEGER := 0;
   v_verified_assignments INTEGER := 0;
+  v_verified_status_updates INTEGER := 0;
+  v_step_audit_exists BOOLEAN := false;
   v_trusted_verification JSONB;
 BEGIN
   v_user_id := auth.uid();
@@ -894,7 +1006,7 @@ BEGIN
     SELECT COUNT(*) INTO v_unverified_mutations
     FROM public.workflow_steps
     WHERE run_id = p_run_id
-      AND mutates_state = true
+      AND (mutates_state = true OR action_id IN ('assign_task', 'reassign_task', 'update_task_status'))
       AND (
         status IS DISTINCT FROM 'completed'
         OR verification_result->>'trusted_source' IS DISTINCT FROM 'db_post_mutation_query'
@@ -928,20 +1040,73 @@ BEGIN
         RAISE EXCEPTION 'VERIFICATION_FAILED: Target developer capacity or availability invariant failed for step %', v_mut_step.step_order;
       END IF;
 
+      SELECT EXISTS (
+        SELECT 1 FROM public.audit_logs
+        WHERE id = (v_mut_step.verification_result->>'audit_event_id')::uuid
+          AND action_type = 'TASK_REASSIGNED'
+      ) INTO v_step_audit_exists;
+
+      IF NOT v_step_audit_exists THEN
+        RAISE EXCEPTION 'VERIFICATION_FAILED: Assignment audit event missing for step %', v_mut_step.step_order;
+      END IF;
+
       v_verified_assignments := v_verified_assignments + 1;
+    END LOOP;
+
+    FOR v_mut_step IN
+      SELECT * FROM public.workflow_steps
+      WHERE run_id = p_run_id AND action_id = 'update_task_status'
+    LOOP
+      SELECT id, status, assignee_id INTO v_live_task
+      FROM public.tasks
+      WHERE id = (v_mut_step.input_payload->>'taskId')::uuid;
+
+      IF NOT FOUND OR v_live_task.status IS DISTINCT FROM (v_mut_step.input_payload->>'newStatus')::public.task_status THEN
+        RAISE EXCEPTION 'VERIFICATION_FAILED: Persisted task status does not match step % expectation', v_mut_step.step_order;
+      END IF;
+
+      IF (v_mut_step.input_payload->>'previousStatus') = 'completed' AND
+         v_live_task.status IS DISTINCT FROM 'completed' AND
+         v_live_task.assignee_id IS NOT NULL THEN
+        SELECT id, availability, is_assignable, max_capacity, current_workload INTO v_live_member
+        FROM public.team_members_with_workload
+        WHERE id = v_live_task.assignee_id;
+
+        IF NOT FOUND OR
+           v_live_member.availability IS DISTINCT FROM 'available' OR
+           v_live_member.is_assignable IS DISTINCT FROM true OR
+           v_live_member.current_workload > v_live_member.max_capacity THEN
+          RAISE EXCEPTION 'VERIFICATION_FAILED: Reopened task assignee capacity or availability invariant failed for step %', v_mut_step.step_order;
+        END IF;
+      END IF;
+
+      SELECT EXISTS (
+        SELECT 1 FROM public.audit_logs
+        WHERE id = (v_mut_step.verification_result->>'audit_event_id')::uuid
+          AND action_type = 'TASK_STATUS_UPDATED'
+      ) INTO v_step_audit_exists;
+
+      IF NOT v_step_audit_exists THEN
+        RAISE EXCEPTION 'VERIFICATION_FAILED: Status update audit event missing for step %', v_mut_step.step_order;
+      END IF;
+
+      v_verified_status_updates := v_verified_status_updates + 1;
     END LOOP;
 
     v_trusted_verification := jsonb_build_object(
       'trusted_source', 'db_sql_verifier',
       'verified', true,
       'verified_assignments', v_verified_assignments,
+      'verified_status_updates', v_verified_status_updates,
       'verified_at', pg_catalog.now()
     );
   ELSE
-    -- Read/report step: caller verification hints are never elevated to trusted evidence
+    -- Read/report step: caller-supplied outputs are never elevated to DB-verified facts
     v_trusted_verification := jsonb_build_object(
-      'trusted_source', 'db_read_step_recorder',
-      'verified', (p_status = 'completed'),
+      'trusted_source', 'caller_reported_read_step',
+      'independently_verified', false,
+      'verified', false,
+      'recorded_status', p_status,
       'recorded_at', pg_catalog.now(),
       'caller_notes_ignored_for_trust', true
     );
@@ -990,9 +1155,12 @@ DECLARE
   v_total_steps INTEGER := 0;
   v_completed_steps INTEGER := 0;
   v_failed_steps INTEGER := 0;
+  v_skipped_steps INTEGER := 0;
   v_pending_steps INTEGER := 0;
   v_mutating_steps INTEGER := 0;
   v_verified_mutating_steps INTEGER := 0;
+  v_max_mutation_order INTEGER := 0;
+  v_verifier_order INTEGER := 0;
   v_has_trusted_verifier BOOLEAN := false;
   v_audit_ids JSONB;
   v_trusted_report JSONB;
@@ -1022,18 +1190,32 @@ BEGIN
     RAISE EXCEPTION 'ALREADY_FINALIZED: Workflow run % is already finalized with status %', p_run_id, v_run.status;
   END IF;
 
+  -- On failed/cancelled runs, explicitly transition unexecuted pending/running steps to skipped
+  -- while preserving already-completed (committed) and failed steps for accurate partial-execution reporting.
+  IF p_status IN ('failed', 'cancelled') THEN
+    UPDATE public.workflow_steps
+    SET status = 'skipped',
+        error_message = COALESCE(error_message, 'Halted prior to execution due to terminal workflow status: ' || p_status::text),
+        executed_at = COALESCE(executed_at, pg_catalog.now())
+    WHERE run_id = p_run_id
+      AND status IN ('pending', 'running');
+  END IF;
+
   SELECT
     COUNT(*),
     COUNT(*) FILTER (WHERE status = 'completed'),
     COUNT(*) FILTER (WHERE status = 'failed'),
+    COUNT(*) FILTER (WHERE status = 'skipped'),
     COUNT(*) FILTER (WHERE status IN ('pending', 'running')),
-    COUNT(*) FILTER (WHERE mutates_state = true),
+    COUNT(*) FILTER (WHERE mutates_state = true OR action_id IN ('assign_task', 'reassign_task', 'update_task_status')),
     COUNT(*) FILTER (
-      WHERE mutates_state = true
+      WHERE (mutates_state = true OR action_id IN ('assign_task', 'reassign_task', 'update_task_status'))
         AND status = 'completed'
         AND verification_result->>'trusted_source' = 'db_post_mutation_query'
         AND COALESCE((verification_result->>'verified')::boolean, false) = true
     ),
+    COALESCE(MAX(step_order) FILTER (WHERE mutates_state = true OR action_id IN ('assign_task', 'reassign_task', 'update_task_status')), 0),
+    COALESCE(MAX(step_order) FILTER (WHERE action_id = 'verify_workflow_outcomes'), 0),
     EXISTS (
       SELECT 1 FROM public.workflow_steps vs
       WHERE vs.run_id = p_run_id
@@ -1046,21 +1228,35 @@ BEGIN
     v_total_steps,
     v_completed_steps,
     v_failed_steps,
+    v_skipped_steps,
     v_pending_steps,
     v_mutating_steps,
     v_verified_mutating_steps,
+    v_max_mutation_order,
+    v_verifier_order,
     v_has_trusted_verifier
   FROM public.workflow_steps
   WHERE run_id = p_run_id;
 
   IF p_status = 'completed' THEN
-    IF v_total_steps = 0 OR v_pending_steps > 0 OR v_failed_steps > 0 OR v_completed_steps IS DISTINCT FROM v_total_steps THEN
-      RAISE EXCEPTION 'PREMATURE_COMPLETION_DENIED: Cannot finalize run as completed (%/% completed, % pending, % failed)',
-        v_completed_steps, v_total_steps, v_pending_steps, v_failed_steps;
+    IF v_total_steps = 0 OR v_pending_steps > 0 OR v_failed_steps > 0 OR v_skipped_steps > 0 OR v_completed_steps IS DISTINCT FROM v_total_steps THEN
+      RAISE EXCEPTION 'PREMATURE_COMPLETION_DENIED: Cannot finalize run as completed (%/% completed, % pending, % failed, % skipped)',
+        v_completed_steps, v_total_steps, v_pending_steps, v_failed_steps, v_skipped_steps;
     END IF;
 
-    IF v_mutating_steps > 0 AND (v_verified_mutating_steps IS DISTINCT FROM v_mutating_steps OR NOT v_has_trusted_verifier) THEN
-      RAISE EXCEPTION 'UNVERIFIED_MUTATION_COMPLETION_DENIED: Mutating run lacks trusted DB post-mutation or SQL verifier evidence';
+    IF v_mutating_steps > 0 THEN
+      IF v_run.requires_confirmation IS DISTINCT FROM true OR
+         v_run.confirmed_at IS NULL OR
+         v_run.approved_by IS DISTINCT FROM v_user_id OR
+         v_run.plan_digest IS NULL THEN
+        RAISE EXCEPTION 'CONFIRMATION_REQUIRED: Mutating workflow lacks trusted confirmation metadata';
+      END IF;
+
+      IF v_verified_mutating_steps IS DISTINCT FROM v_mutating_steps OR
+         NOT v_has_trusted_verifier OR
+         v_verifier_order <= v_max_mutation_order THEN
+        RAISE EXCEPTION 'UNVERIFIED_MUTATION_COMPLETION_DENIED: Mutating run lacks trusted DB post-mutation or ordered SQL verifier evidence';
+      END IF;
     END IF;
   END IF;
 
@@ -1080,10 +1276,18 @@ BEGIN
     'total_steps', v_total_steps,
     'completed_steps', v_completed_steps,
     'failed_steps', v_failed_steps,
+    'skipped_steps', v_skipped_steps,
     'pending_steps', v_pending_steps,
     'mutating_steps', v_mutating_steps,
+    'committed_mutating_steps', v_verified_mutating_steps,
     'verified_mutating_steps', v_verified_mutating_steps,
     'trusted_sql_verifier_passed', v_has_trusted_verifier,
+    'independent_db_verification_scope', CASE
+      WHEN v_mutating_steps > 0 AND v_verified_mutating_steps = v_mutating_steps AND v_has_trusted_verifier THEN 'mutations_and_post_state_verified'
+      WHEN v_mutating_steps > 0 AND v_verified_mutating_steps > 0 THEN 'partial_mutations_committed_before_halt'
+      WHEN v_mutating_steps > 0 THEN 'unverified_or_halted_mutations'
+      ELSE 'caller_reported_read_only_no_db_mutations'
+    END,
     'audit_event_ids', v_audit_ids,
     'finalized_at', pg_catalog.now(),
     'client_report_summary', CASE
@@ -1132,5 +1336,23 @@ $$;
 
 REVOKE ALL ON FUNCTION public.finalize_workflow_run(UUID, public.workflow_status, JSONB, TEXT) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.finalize_workflow_run(UUID, public.workflow_status, JSONB, TEXT) TO authenticated;
+
+-- Migration-time self-check verifying pgcrypto digest() and hmac() resolve cleanly
+DO $$
+DECLARE
+  v_digest TEXT;
+  v_hmac TEXT;
+BEGIN
+  SET LOCAL search_path = pg_catalog, public, extensions, pg_temp;
+  v_digest := public.compute_canonical_workflow_digest(
+    '0000000000000000',
+    '[{"step_order":1,"action_id":"query_tasks","input_payload":{}}]'::jsonb
+  );
+  v_hmac := encode(hmac('self-check'::text, '0123456789abcdef0123456789abcdef'::text, 'sha256'::text), 'hex');
+  IF length(v_digest) <> 64 OR length(v_hmac) <> 64 THEN
+    RAISE EXCEPTION 'Phase 3 pgcrypto verification failed';
+  END IF;
+END
+$$;
 
 COMMIT;

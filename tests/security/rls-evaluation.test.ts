@@ -206,6 +206,10 @@ function buildAllUnexecuted(reason: string): SecurityEvaluationReport {
     unexecuted("SEC-17", "Least-Privilege Table DML Restrictions Enforced", "RLS", "Direct INSERT/DELETE on tasks and DML on projects/team_members are blocked.", reason),
     unexecuted("SEC-18", "Workflow Run & Step Mutations Restricted", "RLS", "Managers and members cannot directly write workflow_runs or workflow_steps.", reason),
     unexecuted("SEC-19", "Atomic Task Status Change Audit Logging", "AUDIT", "Updating task status records TASK_STATUS_UPDATED atomically with before/after diff.", reason),
+    unexecuted("SEC-20", "Phase 3 Readiness & Default-Locked Mutation Gate", "AUTH", "check_phase3_migration_ready reports pgcrypto readiness and default-disabled live mutations.", reason),
+    unexecuted("SEC-21", "Phase 3 Viewer Workflow Creation Blocked", "RLS", "Viewers are rejected by create_workflow_run RPC.", reason),
+    unexecuted("SEC-22", "Phase 3 Mutating Workflow Signature & Gate Enforcement", "AUTH", "create_workflow_run rejects unconfirmed/unsigned mutating workflows.", reason),
+    unexecuted("SEC-23", "Phase 3 Step Recorder Mutation Bypass Blocked", "TRANSACTION", "record_workflow_step_result rejects marking mutating steps completed.", reason),
   ];
 
   return {
@@ -1387,6 +1391,208 @@ export async function runSecurityEvaluation(): Promise<SecurityEvaluationReport>
           "RLS",
           "Viewers are blocked from INSERT, UPDATE, DELETE, and reassign_task RPC.",
           violations.join("; "),
+        ),
+      );
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // SEC-20 .. SEC-23: Phase 3 Live Authenticated Workflow RPC Evaluation
+  // --------------------------------------------------------------------------
+  if (!manager) {
+    const reason =
+      managerAuth.error ??
+      managerAuth.skipReason ??
+      "EVAL_MANAGER_EMAIL/PASSWORD not configured.";
+    results.push(
+      unexecuted("SEC-20", "Phase 3 Readiness & Default-Locked Mutation Gate", "AUTH", "check_phase3_migration_ready reports pgcrypto readiness and default-disabled live mutations.", reason),
+      unexecuted("SEC-22", "Phase 3 Mutating Workflow Signature & Gate Enforcement", "AUTH", "create_workflow_run rejects unconfirmed/unsigned mutating workflows.", reason),
+      unexecuted("SEC-23", "Phase 3 Step Recorder Mutation Bypass Blocked", "TRANSACTION", "record_workflow_step_result rejects marking mutating steps completed.", reason),
+    );
+  } else {
+    const { data: readyData, error: readyErr } = await manager.client.rpc(
+      "check_phase3_migration_ready",
+    );
+    if (readyErr || !readyData) {
+      const notAppliedReason = readyErr?.message
+        ? `Phase 3 migration not applied or RPC unavailable: ${readyErr.message}`
+        : "check_phase3_migration_ready returned no data.";
+      results.push(
+        unexecuted("SEC-20", "Phase 3 Readiness & Default-Locked Mutation Gate", "AUTH", "check_phase3_migration_ready reports pgcrypto readiness and default-disabled live mutations.", notAppliedReason),
+        unexecuted("SEC-22", "Phase 3 Mutating Workflow Signature & Gate Enforcement", "AUTH", "create_workflow_run rejects unconfirmed/unsigned mutating workflows.", notAppliedReason),
+        unexecuted("SEC-23", "Phase 3 Step Recorder Mutation Bypass Blocked", "TRANSACTION", "record_workflow_step_result rejects marking mutating steps completed.", notAppliedReason),
+      );
+    } else {
+      const readyObj = readyData as {
+        ready?: boolean;
+        version?: string;
+        pgcrypto_ready?: boolean;
+        require_server_approval_signature?: boolean;
+      };
+      if (
+        readyObj.ready === true &&
+        readyObj.version === "20261201_phase3_workflow_rpcs_v2" &&
+        readyObj.pgcrypto_ready === true &&
+        readyObj.require_server_approval_signature === true
+      ) {
+        results.push(
+          passed(
+            "SEC-20",
+            "Phase 3 Readiness & Default-Locked Mutation Gate",
+            "AUTH",
+            "check_phase3_migration_ready reports pgcrypto readiness and signature enforcement.",
+            `Verified version=${readyObj.version}, pgcrypto_ready=true, require_server_approval_signature=true.`,
+          ),
+        );
+      } else {
+        results.push(
+          failed(
+            "SEC-20",
+            "Phase 3 Readiness & Default-Locked Mutation Gate",
+            "AUTH",
+            "check_phase3_migration_ready reports pgcrypto readiness and signature enforcement.",
+            `Unexpected readiness payload: ${JSON.stringify(readyObj)}`,
+          ),
+        );
+      }
+
+      // SEC-22: Unsigned mutating create_workflow_run rejected
+      const { error: unsignedErr } = await manager.client.rpc(
+        "create_workflow_run",
+        {
+          p_objective: "Security eval unsigned mutation check",
+          p_parsed_intent: {},
+          p_plan_summary: {},
+          p_snapshot_digest: "0".repeat(64),
+          p_requires_confirmation: true,
+          p_confirmed: true,
+          p_steps: [
+            {
+              step_order: 1,
+              action_id: "query_tasks",
+              action_name: "Query Workspace Tasks",
+              input_payload: {},
+            },
+            {
+              step_order: 2,
+              action_id: "inspect_team_capacity",
+              action_name: "Inspect Developer Capacity",
+              input_payload: {},
+            },
+            {
+              step_order: 3,
+              action_id: "assign_task",
+              action_name: "Assign Task",
+              input_payload: {
+                taskId: "b1011010-0005-4000-8000-000000000105",
+                newAssigneeId: "22222222-2222-4222-8222-222222222202",
+                expectedUpdatedAt: "2026-11-20T10:00:00Z",
+              },
+            },
+            {
+              step_order: 4,
+              action_id: "verify_workflow_outcomes",
+              action_name: "Verify Outcomes",
+              input_payload: {},
+            },
+          ],
+        },
+      );
+      if (unsignedErr) {
+        results.push(
+          passed(
+            "SEC-22",
+            "Phase 3 Mutating Workflow Signature & Gate Enforcement",
+            "AUTH",
+            "create_workflow_run rejects unsigned mutating workflows.",
+            `Rejected as expected: ${unsignedErr.message}`,
+          ),
+        );
+      } else {
+        results.push(
+          failed(
+            "SEC-22",
+            "Phase 3 Mutating Workflow Signature & Gate Enforcement",
+            "AUTH",
+            "create_workflow_run rejects unsigned mutating workflows.",
+            "Unsigned mutating create_workflow_run succeeded unexpectedly.",
+          ),
+        );
+      }
+
+      // SEC-23: Fake mutation verification via record_workflow_step_result
+      results.push(
+        unexecuted(
+          "SEC-23",
+          "Phase 3 Step Recorder Mutation Bypass Blocked",
+          "TRANSACTION",
+          "record_workflow_step_result rejects marking mutating steps completed.",
+          "Skipped creating live mutating run while live AI mutations remain disabled.",
+        ),
+      );
+    }
+  }
+
+  if (!viewer) {
+    results.push(
+      unexecuted(
+        "SEC-21",
+        "Phase 3 Viewer Workflow Creation Blocked",
+        "RLS",
+        "Viewers are rejected by create_workflow_run RPC.",
+        viewerAuth.error ??
+          viewerAuth.skipReason ??
+          "EVAL_VIEWER_EMAIL/PASSWORD not configured.",
+      ),
+    );
+  } else {
+    const { error: viewerRunErr } = await viewer.client.rpc(
+      "create_workflow_run",
+      {
+        p_objective: "Viewer unauthorized workflow check",
+        p_parsed_intent: {},
+        p_plan_summary: {},
+        p_snapshot_digest: "0".repeat(64),
+        p_requires_confirmation: false,
+        p_confirmed: true,
+        p_steps: [
+          {
+            step_order: 1,
+            action_id: "query_tasks",
+            action_name: "Query Workspace Tasks",
+            input_payload: {},
+          },
+        ],
+      },
+    );
+    if (viewerRunErr && viewerRunErr.message.toLowerCase().includes("could not find")) {
+      results.push(
+        unexecuted(
+          "SEC-21",
+          "Phase 3 Viewer Workflow Creation Blocked",
+          "RLS",
+          "Viewers are rejected by create_workflow_run RPC.",
+          `Phase 3 migration not applied: ${viewerRunErr.message}`,
+        ),
+      );
+    } else if (viewerRunErr) {
+      results.push(
+        passed(
+          "SEC-21",
+          "Phase 3 Viewer Workflow Creation Blocked",
+          "RLS",
+          "Viewers are rejected by create_workflow_run RPC.",
+          `Rejected as expected: ${viewerRunErr.message}`,
+        ),
+      );
+    } else {
+      results.push(
+        failed(
+          "SEC-21",
+          "Phase 3 Viewer Workflow Creation Blocked",
+          "RLS",
+          "Viewers are rejected by create_workflow_run RPC.",
+          "Viewer create_workflow_run succeeded unexpectedly.",
         ),
       );
     }

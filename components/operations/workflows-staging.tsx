@@ -61,6 +61,12 @@ export function WorkflowsStaging({
               {runs.length} {runs.length === 1 ? "Run" : "Runs"}
             </span>
             <Link
+              href="/audit"
+              className="rounded-[4px] border border-line bg-surface-elevated px-2.5 py-1 font-mono text-[11px] text-muted hover:border-accent/50 hover:text-ink"
+            >
+              Audit Logs →
+            </Link>
+            <Link
               href="/intent"
               className="rounded-[4px] border border-line bg-surface-elevated px-2.5 py-1 font-mono text-[11px] text-ink hover:border-accent/50"
             >
@@ -116,6 +122,51 @@ export function WorkflowsStaging({
                     {run.objective}
                   </p>
 
+                  {(run.snapshotDigest || run.planDigest || run.verificationReport) && (
+                    <div className="mt-2 flex flex-wrap items-center gap-2 font-mono text-[10px] text-muted">
+                      {run.snapshotDigest && (
+                        <span className="rounded border border-line bg-canvas px-1.5 py-0.5">
+                          Snapshot: {run.snapshotDigest.slice(0, 8)}
+                        </span>
+                      )}
+                      {run.planDigest && (
+                        <span className="rounded border border-line bg-canvas px-1.5 py-0.5">
+                          Plan: {run.planDigest.slice(0, 8)}
+                        </span>
+                      )}
+                      {run.verificationReport &&
+                        typeof run.verificationReport.independent_db_verification_scope ===
+                          "string" && (
+                          <span className="rounded border border-line bg-canvas px-1.5 py-0.5 text-ink">
+                            {run.verificationReport.independent_db_verification_scope.replaceAll(
+                              "_",
+                              " ",
+                            )}
+                          </span>
+                        )}
+                      {run.verificationReport &&
+                        typeof run.verificationReport.committed_mutating_steps ===
+                          "number" &&
+                        run.verificationReport.committed_mutating_steps > 0 && (
+                          <span className="rounded border border-success/30 bg-success/10 px-1.5 py-0.5 text-success">
+                            Committed Mutations:{" "}
+                            {run.verificationReport.committed_mutating_steps}
+                          </span>
+                        )}
+                      {run.verificationReport &&
+                        Array.isArray(run.verificationReport.audit_event_ids) &&
+                        run.verificationReport.audit_event_ids.length > 0 && (
+                          <Link
+                            href="/audit"
+                            className="rounded border border-accent/30 bg-accent/10 px-1.5 py-0.5 text-accent hover:underline"
+                          >
+                            {run.verificationReport.audit_event_ids.length} Audit
+                            Event(s)
+                          </Link>
+                        )}
+                    </div>
+                  )}
+
                   {run.errorMessage && (
                     <p className="mt-1.5 font-mono text-[11px] text-error">
                       Error: {run.errorMessage}
@@ -124,37 +175,71 @@ export function WorkflowsStaging({
 
                   {run.steps.length > 0 && (
                     <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                      {run.steps.map((step) => (
-                        <div
-                          key={step.id}
-                          className="rounded-[4px] border border-line bg-canvas p-2.5 text-[11px]"
-                        >
-                          <div className="flex items-center justify-between font-mono text-[10px]">
-                            <span className="text-muted">
-                              Step 0{step.stepOrder}
-                            </span>
-                            <span
-                              className={
-                                step.status === "completed"
-                                  ? "text-success"
-                                  : step.status === "failed"
-                                    ? "text-error"
-                                    : "text-muted"
-                              }
-                            >
-                              {step.status}
-                            </span>
-                          </div>
-                          <p className="mt-1 font-medium text-ink">
-                            {step.actionName}
-                          </p>
-                          {step.expectedPostcondition && (
-                            <p className="mt-0.5 text-[10px] text-muted line-clamp-2">
-                              {step.expectedPostcondition}
+                      {run.steps.map((step) => {
+                        const trustedSource =
+                          step.verificationResult &&
+                          typeof step.verificationResult.trusted_source ===
+                            "string"
+                            ? step.verificationResult.trusted_source
+                            : null;
+                        const auditId =
+                          step.verificationResult &&
+                          typeof step.verificationResult.audit_event_id ===
+                            "string"
+                            ? step.verificationResult.audit_event_id
+                            : null;
+
+                        return (
+                          <div
+                            key={step.id}
+                            className="rounded-[4px] border border-line bg-canvas p-2.5 text-[11px]"
+                          >
+                            <div className="flex items-center justify-between font-mono text-[10px]">
+                              <span className="text-muted">
+                                Step 0{step.stepOrder}
+                              </span>
+                              <span
+                                className={
+                                  step.status === "completed"
+                                    ? "text-success"
+                                    : step.status === "failed"
+                                      ? "text-error"
+                                      : "text-muted"
+                                }
+                              >
+                                {step.status}
+                              </span>
+                            </div>
+                            <p className="mt-1 font-medium text-ink">
+                              {step.actionName}
                             </p>
-                          )}
-                        </div>
-                      ))}
+                            {step.expectedPostcondition && (
+                              <p className="mt-0.5 text-[10px] text-muted line-clamp-2">
+                                {step.expectedPostcondition}
+                              </p>
+                            )}
+                            {step.errorMessage && (
+                              <p className="mt-1 font-mono text-[10px] text-error line-clamp-2">
+                                {step.errorMessage}
+                              </p>
+                            )}
+                            {(trustedSource || auditId) && (
+                              <div className="mt-1.5 flex flex-wrap gap-1 font-mono text-[9px] text-muted">
+                                {trustedSource && (
+                                  <span className="rounded bg-surface-elevated px-1 py-0.5">
+                                    {trustedSource}
+                                  </span>
+                                )}
+                                {auditId && (
+                                  <span className="rounded bg-surface-elevated px-1 py-0.5 text-accent">
+                                    audit {auditId.slice(0, 8)}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>

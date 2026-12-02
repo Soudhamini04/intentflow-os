@@ -7,6 +7,8 @@ import type { WorkflowRun, WorkflowStep } from "@/lib/types";
 
 export type WorkflowRunWithSteps = WorkflowRun & {
   planSummary?: Record<string, unknown>;
+  planDigest?: string | null;
+  approvedBy?: string | null;
   verificationReport?: Record<string, unknown> | null;
   snapshotDigest?: string | null;
   requiresConfirmation?: boolean;
@@ -108,6 +110,8 @@ export async function getWorkflowHistoryData(): Promise<{
       completedAt: r.completed_at,
       planSummary:
         (r as { plan_summary?: Record<string, unknown> }).plan_summary ?? {},
+      planDigest: (r as { plan_digest?: string | null }).plan_digest ?? null,
+      approvedBy: (r as { approved_by?: string | null }).approved_by ?? null,
       verificationReport:
         (r as { verification_report?: Record<string, unknown> | null })
           .verification_report ?? null,

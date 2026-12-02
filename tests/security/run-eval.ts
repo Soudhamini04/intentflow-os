@@ -51,11 +51,20 @@ function runStaticSqlVerification(): StaticCheck[] {
     "migrations",
     "20261201_phase2_grants_and_audit.sql",
   );
+  const phase3MigrationPath = path.join(
+    rootDir,
+    "supabase",
+    "migrations",
+    "20261201_phase3_workflow_rpcs.sql",
+  );
   const seedPath = path.join(rootDir, "supabase", "seed.sql");
 
   const migrationSql = fs.readFileSync(migrationPath, "utf-8");
   const incrementalSql = fs.existsSync(incrementalMigrationPath)
     ? fs.readFileSync(incrementalMigrationPath, "utf-8")
+    : "";
+  const phase3Sql = fs.existsSync(phase3MigrationPath)
+    ? fs.readFileSync(phase3MigrationPath, "utf-8")
     : "";
   const seedSql = fs.readFileSync(seedPath, "utf-8");
 
@@ -239,6 +248,66 @@ function runStaticSqlVerification(): StaticCheck[] {
         incrementalSql.includes("Unexpected column-level privileges remain"),
       details:
         "Verified migration explicitly inspects information_schema.column_privileges, revokes pre-existing column privileges across all workspace tables, and asserts zero unexpected column grants remain.",
+    },
+    {
+      id: "STAT-17",
+      name: "Phase 3 Mutation Gate Default Disabled & Mandatory Signature Enforcement",
+      file: "20261201_phase3_workflow_rpcs.sql",
+      passed:
+        phase3Sql.includes("live_ai_mutations_enabled BOOLEAN NOT NULL DEFAULT false") &&
+        phase3Sql.includes("require_server_approval_signature BOOLEAN NOT NULL DEFAULT true") &&
+        phase3Sql.includes("VALUES (true, false, true)") &&
+        phase3Sql.includes("REVOKE ALL ON TABLE public.workflow_runtime_config FROM PUBLIC, anon, authenticated"),
+      details:
+        "Verified workflow_runtime_config defaults live_ai_mutations_enabled=false and require_server_approval_signature=true with zero client privileges.",
+    },
+    {
+      id: "STAT-18",
+      name: "Phase 3 pgcrypto Digest & HMAC Resolution Self-Check",
+      file: "20261201_phase3_workflow_rpcs.sql",
+      passed:
+        phase3Sql.includes('CREATE EXTENSION IF NOT EXISTS "pgcrypto"') &&
+        phase3Sql.includes("SET search_path = pg_catalog, public, extensions, pg_temp") &&
+        phase3Sql.includes("Phase 3 pgcrypto verification failed") &&
+        phase3Sql.includes("length(approval_hmac_secret) >= 32"),
+      details:
+        "Verified pgcrypto search_path resolution, migration-time self-check, and 32+ character secret enforcement.",
+    },
+    {
+      id: "STAT-19",
+      name: "Phase 3 Single-Use Nonce Replay & Canonical HMAC Verification",
+      file: "20261201_phase3_workflow_rpcs.sql",
+      passed:
+        phase3Sql.includes("CREATE TABLE IF NOT EXISTS public.workflow_approval_nonces") &&
+        phase3Sql.includes("APPROVAL_REPLAY_DETECTED") &&
+        phase3Sql.includes("INVALID_APPROVAL_SIGNATURE") &&
+        phase3Sql.includes("compute_canonical_workflow_digest"),
+      details:
+        "Verified server-signed HMAC-SHA256 binding, canonical digest computation, and single-use nonce ledger.",
+    },
+    {
+      id: "STAT-20",
+      name: "Phase 3 Mutation Bypass Block & Honest Read-Only Labeling",
+      file: "20261201_phase3_workflow_rpcs.sql",
+      passed:
+        phase3Sql.includes("FORBIDDEN_MUTATION_BYPASS") &&
+        phase3Sql.includes("'trusted_source', 'caller_reported_read_step'") &&
+        phase3Sql.includes("'independently_verified', false") &&
+        !phase3Sql.includes("'verified', (p_status = 'completed')"),
+      details:
+        "Verified generic step recorder blocks mutating step completion and never marks caller-supplied read-only outputs as independently DB-verified.",
+    },
+    {
+      id: "STAT-21",
+      name: "Phase 3 Assignment & Status Update Post-Mutation Verification",
+      file: "20261201_phase3_workflow_rpcs.sql",
+      passed:
+        phase3Sql.includes("IF NOT FOUND OR v_verified_task.assignee_id IS DISTINCT FROM p_new_assignee_id THEN") &&
+        phase3Sql.includes("execute_workflow_status_update") &&
+        phase3Sql.includes("verified_status_updates") &&
+        phase3Sql.includes("PREMATURE_COMPLETION_DENIED"),
+      details:
+        "Verified execute_workflow_assignment FOUND bug fix, status update audit verification, verify_workflow_outcomes status/assignment/capacity checks, and premature completion denial.",
     },
   ];
 

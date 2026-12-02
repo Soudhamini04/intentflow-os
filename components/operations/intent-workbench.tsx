@@ -29,6 +29,7 @@ import { EmptyState } from "@/components/ui/empty-state";
 import {
   executePlannedWorkflowAction,
   interpretAndPlanIntentAction,
+  replanFromFreshStateAction,
   replanWithOverridesAction,
 } from "@/lib/actions/intent";
 import { cn } from "@/lib/cn";
@@ -39,6 +40,7 @@ import type {
   WorkflowExecutionResult,
 } from "@/lib/intent/executor";
 import type { WorkflowPlan } from "@/lib/intent/planner";
+import type { PlanComparisonResult } from "@/lib/intent/recovery";
 import type {
   IntentConstraintOverrides,
   InterpretedIntent,
@@ -106,6 +108,8 @@ export function IntentWorkbench({
     useState<MutationGateStatus>(initialGateStatus);
   const [executionResult, setExecutionResult] =
     useState<WorkflowExecutionResult | null>(null);
+  const [planComparison, setPlanComparison] =
+    useState<PlanComparisonResult | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [copiedReport, setCopiedReport] = useState(false);
@@ -117,6 +121,7 @@ export function IntentWorkbench({
     (targetObjective: string, nextOverrides: IntentConstraintOverrides) => {
       setErrorMessage(null);
       setExecutionResult(null);
+      setPlanComparison(null);
       setConfirmed(false);
 
       startPlanningTransition(async () => {
@@ -138,11 +143,47 @@ export function IntentWorkbench({
     [],
   );
 
+  const handleSafeReplanFromFreshState = useCallback(() => {
+    if (!intent || !plan) {
+      runInterpretAndPlan(objective, overrides);
+      return;
+    }
+
+    setErrorMessage(null);
+    setConfirmed(false);
+
+    startPlanningTransition(async () => {
+      const res = await replanFromFreshStateAction({
+        baseIntent: intent,
+        previousPlan: {
+          planDigest: plan.planDigest,
+          steps: plan.steps,
+          hasMutations: plan.hasMutations,
+        },
+        overrides,
+      });
+
+      if (!res.success || !res.intent || !res.plan) {
+        setErrorMessage(
+          res.error ?? "Failed to re-plan against fresh workspace state.",
+        );
+        return;
+      }
+
+      setIntent(res.intent);
+      setPlan(res.plan);
+      setExecutionResult(null);
+      setPlanComparison(res.planComparison ?? null);
+      if (res.gateStatus) setGateStatus(res.gateStatus);
+    });
+  }, [intent, objective, overrides, plan, runInterpretAndPlan]);
+
   const applyConstraintUpdate = (patch: Partial<IntentConstraintOverrides>) => {
     const nextOverrides = { ...overrides, ...patch };
     setOverrides(nextOverrides);
     setConfirmed(false);
     setExecutionResult(null);
+    setPlanComparison(null);
 
     if (!intent) {
       return;
@@ -180,18 +221,30 @@ export function IntentWorkbench({
 
       setExecutionResult(res);
       if (res.gateStatus) setGateStatus(res.gateStatus);
-      if (res.status === "completed") {
+      if (res.status === "completed" || res.persistedToDatabase) {
         router.refresh();
       }
     });
   };
+
+  const requiresManagerRole = Boolean(
+    plan?.steps.some(
+      (s) => s.actionId === "assign_task" || s.actionId === "reassign_task",
+    ),
+  );
+
+  const actorCanMutatePlan =
+    !plan?.hasMutations ||
+    (requiresManagerRole
+      ? actorRole === "manager"
+      : actorRole === "manager" || actorRole === "member");
 
   const canExecuteMutations =
     Boolean(plan?.executable) &&
     (!plan?.hasMutations ||
       (isAuthenticated &&
         hasActiveProfile &&
-        actorRole === "manager" &&
+        actorCanMutatePlan &&
         confirmed &&
         gateStatus.liveMutationsEnabled));
 
@@ -796,10 +849,21 @@ export function IntentWorkbench({
               )}
 
               {plan.unassignedDueToCapacity.length > 0 && (
-                <div className="mt-4 rounded-[4px] border border-warning/30 bg-warning/10 p-3 text-[11px] text-warning">
-                  <strong>Capacity Limit Enforced:</strong>{" "}
-                  {plan.unassignedDueToCapacity.length} task(s) could not be assigned
-                  without exceeding developer max_capacity.
+                <div className="mt-4 rounded-[4px] border border-warning/30 bg-warning/10 p-3 text-[11px] text-warning space-y-1.5">
+                  <div>
+                    <strong>Capacity &amp; Availability Limit Enforced:</strong>{" "}
+                    {plan.unassignedDueToCapacity.length} task(s) could not be
+                    assigned without exceeding developer{" "}
+                    <code className="font-mono text-ink">max_capacity</code> or
+                    availability rules.
+                  </div>
+                  <ul className="list-disc pl-4 font-mono text-[10px] text-warning/90">
+                    {plan.unassignedDueToCapacity.map((item) => (
+                      <li key={item.taskId}>
+                        {item.taskIdentifier}: {item.reason}
+                      </li>
+                    ))}
+                  </ul>
                 </div>
               )}
             </div>
@@ -898,6 +962,26 @@ export function IntentWorkbench({
 
             {plan.hasMutations && (
               <div className="mt-4 space-y-3 border-t border-line pt-4">
+                {planComparison && (
+                  <div
+                    className={cn(
+                      "rounded-[4px] border p-3 text-[11px] space-y-1",
+                      planComparison.materiallyChanged
+                        ? "border-warning/40 bg-warning/10 text-warning"
+                        : "border-line bg-surface-elevated text-muted",
+                    )}
+                  >
+                    <div className="font-mono font-medium">
+                      {planComparison.materiallyChanged
+                        ? "Material Plan Change Detected — Fresh Confirmation Required"
+                        : "Replanned Against Fresh Snapshot"}
+                    </div>
+                    {planComparison.summaryLines.map((line, i) => (
+                      <p key={i}>{line}</p>
+                    ))}
+                  </div>
+                )}
+
                 {!gateStatus.liveMutationsEnabled && (
                   <div className="flex items-start gap-2.5 rounded-[4px] border border-warning/30 bg-warning/10 p-3 text-[12px] text-warning">
                     <Lock className="size-4 shrink-0 mt-0.5" />
@@ -989,7 +1073,7 @@ export function IntentWorkbench({
                     {executionResult.recovery.replanPayload.shouldReplan && (
                       <button
                         type="button"
-                        onClick={() => runInterpretAndPlan(objective, overrides)}
+                        onClick={handleSafeReplanFromFreshState}
                         className={cn(
                           "inline-flex items-center gap-1 rounded-[4px] border border-warning/40 bg-canvas px-2.5 py-1 font-mono text-[10px] text-ink hover:border-accent",
                           focusRing,
@@ -1003,6 +1087,105 @@ export function IntentWorkbench({
                   <p className="mt-1 text-[11px] text-muted">
                     {executionResult.recovery.suggestedUserMessage}
                   </p>
+                </div>
+              )}
+
+              {executionResult.partialExecution &&
+                (executionResult.partialExecution.hasPartialMutations ||
+                  !executionResult.partialExecution.finalizationSucceeded) && (
+                  <div className="mt-3 rounded-[4px] border border-warning/40 bg-warning/10 p-3.5 text-[12px] space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono text-[11px] font-medium text-warning">
+                        Partial Execution &amp; Committed Mutation Ledger (
+                        {executionResult.partialExecution.committedMutationsCount}{" "}
+                        committed)
+                      </span>
+                      <div className="flex items-center gap-2 font-mono text-[10px]">
+                        <Link
+                          href="/workflows"
+                          className="text-accent hover:underline"
+                        >
+                          Workflow History →
+                        </Link>
+                        <Link
+                          href="/audit"
+                          className="text-accent hover:underline"
+                        >
+                          Audit Logs →
+                        </Link>
+                      </div>
+                    </div>
+                    {!executionResult.partialExecution.finalizationSucceeded && (
+                      <p className="font-mono text-[11px] text-error">
+                        Finalization warning:{" "}
+                        {executionResult.partialExecution.finalizationError ??
+                          "Workflow run finalization did not succeed."}
+                      </p>
+                    )}
+                    {executionResult.partialExecution.committedMutations.length >
+                      0 && (
+                      <ul className="space-y-1 font-mono text-[11px] text-ink">
+                        {executionResult.partialExecution.committedMutations.map(
+                          (m) => (
+                            <li key={`${m.stepOrder}-${m.taskId}`}>
+                              Step 0{m.stepOrder}: {m.outcomeSummary}
+                              {m.auditEventId
+                                ? ` (audit ${m.auditEventId.slice(0, 8)})`
+                                : ""}
+                            </li>
+                          ),
+                        )}
+                      </ul>
+                    )}
+                  </div>
+                )}
+
+              {executionResult.steps.length > 0 && (
+                <div className="mt-4 space-y-2">
+                  <div className="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-muted">
+                    <span>Step-by-Step Execution Trace</span>
+                    {executionResult.runNumber && (
+                      <span>Run #{executionResult.runNumber}</span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    {executionResult.steps.map((s) => (
+                      <div
+                        key={s.stepOrder}
+                        className={cn(
+                          "rounded-[4px] border p-2.5 text-[11px]",
+                          s.status === "completed"
+                            ? "border-line bg-surface-elevated"
+                            : s.status === "failed"
+                              ? "border-error/40 bg-error/5"
+                              : "border-line/60 bg-canvas opacity-80",
+                        )}
+                      >
+                        <div className="flex items-center justify-between font-mono text-[10px]">
+                          <span className="text-muted">
+                            Step 0{s.stepOrder} · {s.actionId}
+                          </span>
+                          <span
+                            className={
+                              s.status === "completed"
+                                ? "text-success"
+                                : s.status === "failed"
+                                  ? "text-error"
+                                  : "text-muted"
+                            }
+                          >
+                            {s.status.toUpperCase()}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-ink">{s.outputSummary}</p>
+                        {s.verificationScope && (
+                          <span className="mt-1 inline-block font-mono text-[9px] uppercase text-muted">
+                            Source: {s.verificationScope.replace("_", " ")}
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
 

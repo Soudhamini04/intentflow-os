@@ -12,11 +12,19 @@ export type WorkspaceSnapshot = {
   snapshotDigest: string;
 };
 
+export type SnapshotDriftItem = {
+  kind: "task_added" | "task_removed" | "task_changed" | "member_changed";
+  id: string;
+  label: string;
+  summary: string;
+};
+
 export type StaleStateCheck = {
   isStale: boolean;
   expectedDigest: string;
   actualDigest: string;
   reason?: string;
+  drifts?: SnapshotDriftItem[];
 };
 
 const PRIORITY_WEIGHT: Record<Priority, number> = {
@@ -106,6 +114,106 @@ export function detectStaleSnapshot(
     reason:
       "Workspace tasks or team capacity changed since this workflow plan was generated. Re-interpret or re-plan against the latest snapshot before executing.",
   };
+}
+
+export function diffWorkspaceSnapshots(
+  before: WorkspaceSnapshot,
+  after: WorkspaceSnapshot,
+): SnapshotDriftItem[] {
+  const drifts: SnapshotDriftItem[] = [];
+  const beforeTaskMap = new Map(before.tasks.map((t) => [t.id, t]));
+  const afterTaskMap = new Map(after.tasks.map((t) => [t.id, t]));
+  const afterMemberMap = new Map(after.members.map((m) => [m.id, m]));
+  const beforeMemberMap = new Map(before.members.map((m) => [m.id, m]));
+
+  for (const afterTask of after.tasks) {
+    const prev = beforeTaskMap.get(afterTask.id);
+    if (!prev) {
+      drifts.push({
+        kind: "task_added",
+        id: afterTask.id,
+        label: afterTask.identifier,
+        summary: `New task ${afterTask.identifier} appeared in workspace.`,
+      });
+      continue;
+    }
+
+    const changes: string[] = [];
+    if (prev.assigneeId !== afterTask.assigneeId) {
+      const prevName = prev.assigneeId
+        ? beforeMemberMap.get(prev.assigneeId)?.name ?? prev.assigneeId
+        : "Unassigned";
+      const nextName = afterTask.assigneeId
+        ? afterMemberMap.get(afterTask.assigneeId)?.name ?? afterTask.assigneeId
+        : "Unassigned";
+      changes.push(`assignee ${prevName} → ${nextName}`);
+    }
+    if (prev.status !== afterTask.status) {
+      changes.push(`status ${prev.status} → ${afterTask.status}`);
+    }
+    if (prev.priority !== afterTask.priority) {
+      changes.push(`priority ${prev.priority} → ${afterTask.priority}`);
+    }
+    if (prev.dueDate !== afterTask.dueDate) {
+      changes.push(`dueDate ${prev.dueDate} → ${afterTask.dueDate}`);
+    }
+    if (changes.length === 0 && prev.updatedAt !== afterTask.updatedAt) {
+      changes.push(`updatedAt changed (${prev.updatedAt} → ${afterTask.updatedAt})`);
+    }
+    if (changes.length > 0) {
+      drifts.push({
+        kind: "task_changed",
+        id: afterTask.id,
+        label: afterTask.identifier,
+        summary: `${afterTask.identifier}: ${changes.join(", ")}`,
+      });
+    }
+  }
+
+  for (const prevTask of before.tasks) {
+    if (!afterTaskMap.has(prevTask.id)) {
+      drifts.push({
+        kind: "task_removed",
+        id: prevTask.id,
+        label: prevTask.identifier,
+        summary: `Task ${prevTask.identifier} was removed from workspace.`,
+      });
+    }
+  }
+
+  for (const afterMember of after.members) {
+    const prev = beforeMemberMap.get(afterMember.id);
+    if (!prev) continue;
+    const changes: string[] = [];
+    if (prev.availability !== afterMember.availability) {
+      changes.push(
+        `availability ${prev.availability} → ${afterMember.availability}`,
+      );
+    }
+    if ((prev.isAssignable ?? true) !== (afterMember.isAssignable ?? true)) {
+      changes.push(
+        `assignable ${prev.isAssignable ?? true} → ${afterMember.isAssignable ?? true}`,
+      );
+    }
+    if (
+      prev.currentWorkload !== afterMember.currentWorkload ||
+      prev.maxCapacity !== afterMember.maxCapacity
+    ) {
+      changes.push(
+        `workload ${prev.currentWorkload}/${prev.maxCapacity} → ${afterMember.currentWorkload}/${afterMember.maxCapacity}`,
+      );
+    }
+    if (changes.length > 0) {
+      drifts.push({
+        kind: "member_changed",
+        id: afterMember.id,
+        label: afterMember.name,
+        summary: `${afterMember.name}: ${changes.join(", ")}`,
+      });
+    }
+  }
+
+  return drifts;
 }
 
 export function filterMatchingTasks(

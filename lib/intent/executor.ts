@@ -1,5 +1,7 @@
+﻿import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Role, Task, TeamMember } from "../types";
+import { createWorkflowApproval } from "./approval";
 import type { PlannedStep, WorkflowPlan } from "./planner";
 import {
   defaultPhase4RecoveryAdapter,
@@ -33,8 +35,13 @@ export type VerifiedWorkflowReport = {
   overdueMatchedCount: number;
   assignmentsAttempted: number;
   assignmentsVerified: number;
+  statusUpdatesAttempted?: number;
+  statusUpdatesVerified?: number;
   skippedCount: number;
   unassignedDueToCapacityCount: number;
+  verificationScope?:
+    | "db_verified_mutations"
+    | "snapshot_grounded_read_only";
   assertions: VerificationAssertion[];
   auditEventIds: string[];
   summaryLines: string[];
@@ -47,7 +54,32 @@ export type StepExecutionTrace = {
   status: "completed" | "failed" | "skipped";
   outputSummary: string;
   verificationPassed: boolean;
+  verificationScope?:
+    | "db_verified"
+    | "snapshot_grounded"
+    | "caller_reported"
+    | "failed"
+    | "skipped";
   errorMessage?: string;
+};
+
+export type CommittedMutationRecord = {
+  stepOrder: number;
+  actionId: PlannedStep["actionId"];
+  taskId: string;
+  taskIdentifier: string;
+  outcomeSummary: string;
+  auditEventId: string | null;
+};
+
+export type PartialExecutionSummary = {
+  hasPartialMutations: boolean;
+  committedMutationsCount: number;
+  committedMutations: CommittedMutationRecord[];
+  failedStepOrder: number | null;
+  failedActionId: PlannedStep["actionId"] | null;
+  finalizationSucceeded: boolean;
+  finalizationError?: string;
 };
 
 export type WorkflowExecutionResult = {
@@ -64,62 +96,105 @@ export type WorkflowExecutionResult = {
   steps: StepExecutionTrace[];
   report: VerifiedWorkflowReport | null;
   recovery: RecoveryRecommendation | null;
+  partialExecution?: PartialExecutionSummary;
   error?: string;
   gateStatus?: MutationGateStatus;
 };
+
+async function checkedWorkflowRpc<T = Record<string, unknown>>(
+  supabase: SupabaseClient,
+  functionName: string,
+  args: Record<string, unknown>,
+): Promise<T> {
+  const { data, error } = await supabase.rpc(functionName, args);
+
+  if (error) {
+    throw new Error(`${functionName}: ${error.message}`);
+  }
+
+  if (data === null || data === undefined) {
+    throw new Error(`${functionName}: Database returned an empty response.`);
+  }
+
+  return data as T;
+}
 
 export async function checkMutationGateStatus(
   supabase: SupabaseClient | null,
 ): Promise<MutationGateStatus> {
   const envFlagEnabled = process.env.ENABLE_LIVE_AI_MUTATIONS === "true";
 
-  if (!supabase) {
-    return {
-      liveMutationsEnabled: false,
-      envFlagEnabled,
-      phase3RpcReady: false,
-      reason:
-        "Supabase client is not connected. Live AI mutations remain disabled.",
-    };
-  }
+  const secretConfigured =
+    (process.env.WORKFLOW_APPROVAL_SECRET?.length ?? 0) >= 32;
 
   let phase3RpcReady = false;
+
+  const blocked = (reason: string): MutationGateStatus => ({
+    liveMutationsEnabled: false,
+    envFlagEnabled,
+    phase3RpcReady,
+    reason,
+  });
+
+  if (!supabase) {
+    return blocked("Supabase client is not connected.");
+  }
+
   try {
     const { data, error } = await supabase.rpc("check_phase3_migration_ready");
-    if (!error && data && (data as { ready?: boolean }).ready === true) {
-      phase3RpcReady = true;
+
+    if (error || !data) {
+      return blocked("Phase 3 database readiness check failed.");
     }
-  } catch {
-    phase3RpcReady = false;
-  }
 
-  if (!phase3RpcReady) {
+    const readyPayload = data as {
+      ready?: boolean;
+      version?: string;
+      workflow_rpcs?: boolean;
+      pgcrypto_ready?: boolean;
+      db_mutations_enabled?: boolean;
+      require_server_approval_signature?: boolean;
+      approval_secret_configured?: boolean;
+    };
+
+    phase3RpcReady =
+      readyPayload.ready === true &&
+      readyPayload.version === "20261201_phase3_workflow_rpcs_v2" &&
+      readyPayload.workflow_rpcs === true &&
+      readyPayload.pgcrypto_ready !== false;
+
+    if (!phase3RpcReady) {
+      return blocked("Hardened Phase 3 migration is not verified.");
+    }
+
+    if (!envFlagEnabled) {
+      return blocked("Application mutation gate is disabled.");
+    }
+
+    if (readyPayload.db_mutations_enabled !== true) {
+      return blocked("Database mutation gate is disabled.");
+    }
+
+    if (readyPayload.require_server_approval_signature !== true) {
+      return blocked("Database signature enforcement is disabled.");
+    }
+
+    if (
+      readyPayload.approval_secret_configured !== true ||
+      !secretConfigured
+    ) {
+      return blocked("Workflow approval secret is not configured.");
+    }
+
     return {
-      liveMutationsEnabled: false,
+      liveMutationsEnabled: true,
       envFlagEnabled,
-      phase3RpcReady: false,
-      reason:
-        "Phase 3 SQL migration (20261201_phase3_workflow_rpcs.sql) is not yet applied/verified on the live database. Live AI mutations are disabled.",
+      phase3RpcReady,
+      reason: "All mutation readiness conditions are satisfied.",
     };
+  } catch {
+    return blocked("Database readiness verification failed.");
   }
-
-  if (!envFlagEnabled) {
-    return {
-      liveMutationsEnabled: false,
-      envFlagEnabled: false,
-      phase3RpcReady: true,
-      reason:
-        "Live AI mutations are gated (ENABLE_LIVE_AI_MUTATIONS is not enabled). Complete Phase 2 & Phase 3 live authorization verification before enabling mutations.",
-    };
-  }
-
-  return {
-    liveMutationsEnabled: true,
-    envFlagEnabled: true,
-    phase3RpcReady: true,
-    reason:
-      "Phase 3 workflow RPCs verified and live AI mutation execution enabled.",
-  };
 }
 
 export function validateExecutionPreconditions(params: {
@@ -170,11 +245,55 @@ export function validateExecutionPreconditions(params: {
       };
     }
 
-    if (actorRole !== "manager") {
+    const hasAssignmentMutation = plan.steps.some(
+      (s) => s.actionId === "assign_task" || s.actionId === "reassign_task",
+    );
+
+    if (hasAssignmentMutation && actorRole !== "manager") {
       return {
         ok: false,
         status: "blocked_auth",
-        error: `Role '${actorRole}' is not authorized to execute mutating workflows. Manager role is required.`,
+        error: `Role '${actorRole}' is not authorized to execute task assignment workflows. Manager role is required.`,
+      };
+    }
+
+    if (actorRole !== "manager" && actorRole !== "member") {
+      return {
+        ok: false,
+        status: "blocked_auth",
+        error: `Role '${actorRole}' is not authorized to execute mutating workflows.`,
+      };
+    }
+
+    // Fail closed if any mutating step lacks expectedUpdatedAt or ordering guarantees
+    let lastMutationOrder = 0;
+    let verifyOrder = 0;
+    for (const step of plan.steps) {
+      if (
+        step.actionId === "assign_task" ||
+        step.actionId === "reassign_task" ||
+        step.actionId === "update_task_status"
+      ) {
+        const expectedTs = step.inputPayload.expectedUpdatedAt;
+        if (typeof expectedTs !== "string" || expectedTs.trim().length === 0) {
+          return {
+            ok: false,
+            status: "stale_state",
+            error: `STALE_STATE: Step ${step.stepOrder} (${step.actionId}) is missing expectedUpdatedAt.`,
+          };
+        }
+        lastMutationOrder = Math.max(lastMutationOrder, step.stepOrder);
+      } else if (step.actionId === "verify_workflow_outcomes") {
+        verifyOrder = step.stepOrder;
+      }
+    }
+
+    if (verifyOrder === 0 || verifyOrder <= lastMutationOrder) {
+      return {
+        ok: false,
+        status: "failed",
+        error:
+          "Mutating workflow plan must include verify_workflow_outcomes after all mutation steps.",
       };
     }
 
@@ -266,12 +385,43 @@ function buildReadOnlyReport(params: {
     overdueMatchedCount,
     assignmentsAttempted: 0,
     assignmentsVerified: 0,
+    statusUpdatesAttempted: 0,
+    statusUpdatesVerified: 0,
     skippedCount: plan.skippedTasks.length,
     unassignedDueToCapacityCount: plan.unassignedDueToCapacity.length,
+    verificationScope: "snapshot_grounded_read_only",
     assertions,
     auditEventIds: [],
     summaryLines,
   };
+}
+
+function appendSkippedRemainingSteps(
+  traces: StepExecutionTrace[],
+  planSteps: PlannedStep[],
+  completedOrders: number[],
+  failedStepOrder: number | null,
+) {
+  for (const step of planSteps) {
+    if (
+      completedOrders.includes(step.stepOrder) ||
+      step.stepOrder === failedStepOrder
+    ) {
+      continue;
+    }
+    if (traces.some((t) => t.stepOrder === step.stepOrder)) {
+      continue;
+    }
+    traces.push({
+      stepOrder: step.stepOrder,
+      actionId: step.actionId,
+      actionName: step.actionName,
+      status: "skipped",
+      outputSummary: "Halted prior to execution due to earlier step failure.",
+      verificationPassed: false,
+      verificationScope: "skipped",
+    });
+  }
 }
 
 export async function executeWorkflowPlan(params: {
@@ -297,7 +447,34 @@ export async function executeWorkflowPlan(params: {
     loadFreshSnapshot,
   } = params;
 
-  const currentSnapshot = await loadFreshSnapshot();
+  let currentSnapshot: WorkspaceSnapshot;
+  try {
+    currentSnapshot = await loadFreshSnapshot();
+  } catch (err: unknown) {
+    const message =
+      err instanceof Error
+        ? err.message
+        : "Unable to load fresh workspace snapshot.";
+    return {
+      status: "failed",
+      persistedToDatabase: false,
+      runId: null,
+      runNumber: null,
+      steps: [],
+      report: null,
+      recovery: defaultPhase4RecoveryAdapter.recommendRecovery({
+        runId: null,
+        failedStepOrder: 0,
+        actionId: "query_tasks",
+        errorMessage: message,
+        completedStepOrders: [],
+        originalIntent: intent,
+        actorRole,
+      }),
+      error: message,
+    };
+  }
+
   const gateStatus = await checkMutationGateStatus(supabase);
 
   const preflight = validateExecutionPreconditions({
@@ -325,23 +502,28 @@ export async function executeWorkflowPlan(params: {
     };
   }
 
-  // Read-only workflows can execute safely without mutation gate; persist run via RPC only if Phase 3 RPCs exist & actor is manager/member
+  // Read-only workflows can execute without mutation gate; persist via RPC when Phase 3 RPCs exist & actor is manager/member
   if (!plan.hasMutations) {
+    const shouldPersistReadOnly = Boolean(
+      supabase &&
+        gateStatus.phase3RpcReady &&
+        isAuthenticated &&
+        hasActiveProfile &&
+        actorRole !== "viewer",
+    );
+
     let runId: string | null = null;
     let runNumber: number | null = null;
-    let persisted = false;
-
     const traces: StepExecutionTrace[] = [];
-    if (
-      supabase &&
-      gateStatus.phase3RpcReady &&
-      isAuthenticated &&
-      hasActiveProfile &&
-      actorRole !== "viewer"
-    ) {
-      const { data: runData, error: runErr } = await supabase.rpc(
-        "create_workflow_run",
-        {
+    const completedOrders: number[] = [];
+    let finalizationAttempted = false;
+
+    if (shouldPersistReadOnly && supabase) {
+      try {
+        const runData = await checkedWorkflowRpc<{
+          run_id?: string;
+          run_number?: number;
+        }>(supabase, "create_workflow_run", {
           p_objective: plan.objective,
           p_parsed_intent: intent,
           p_plan_summary: {
@@ -362,60 +544,225 @@ export async function executeWorkflowPlan(params: {
             expected_postcondition: s.expectedPostcondition,
             cost: s.cost,
           })),
-        },
-      );
+        });
 
-      if (!runErr && runData) {
-        runId = (runData as { run_id: string }).run_id;
-        runNumber = (runData as { run_number: number }).run_number;
-        persisted = true;
+        if (!runData.run_id || typeof runData.run_number !== "number") {
+          throw new Error(
+            "create_workflow_run: Missing run_id or run_number in response.",
+          );
+        }
+
+        runId = runData.run_id;
+        runNumber = runData.run_number;
+
+        for (const step of plan.steps) {
+          const stepRes = await checkedWorkflowRpc<{
+            success?: boolean;
+            verification?: { verified?: boolean; trusted_source?: string };
+          }>(supabase, "record_workflow_step_result", {
+            p_run_id: runId,
+            p_step_order: step.stepOrder,
+            p_status: "completed",
+            p_output_payload: {
+              matchedTasksCount: plan.matchedTasksCount,
+              snapshotDigest: currentSnapshot.snapshotDigest,
+              summary: step.expectedPostcondition,
+            },
+            p_verification_result: null,
+          });
+
+          if (stepRes.success !== true) {
+            throw new Error(
+              `record_workflow_step_result: Step ${step.stepOrder} failed to persist.`,
+            );
+          }
+
+          const isSqlVerifier =
+            step.actionId === "verify_workflow_outcomes" &&
+            stepRes.verification?.trusted_source === "db_sql_verifier" &&
+            stepRes.verification?.verified === true;
+
+          completedOrders.push(step.stepOrder);
+          traces.push({
+            stepOrder: step.stepOrder,
+            actionId: step.actionId,
+            actionName: step.actionName,
+            status: "completed",
+            outputSummary:
+              step.actionId === "query_tasks"
+                ? `Matched ${plan.matchedTasksCount} task(s) in live snapshot ${currentSnapshot.snapshotDigest.slice(0, 8)}.`
+                : step.expectedPostcondition,
+            verificationPassed: true,
+            verificationScope: isSqlVerifier
+              ? "db_verified"
+              : "snapshot_grounded",
+          });
+        }
+
+        const report = buildReadOnlyReport({
+          plan,
+          snapshot: currentSnapshot,
+          persistedRunId: runId,
+          runNumber,
+        });
+
+        finalizationAttempted = true;
+        const finalizeRes = await checkedWorkflowRpc<{
+          success?: boolean;
+          status?: string;
+        }>(supabase, "finalize_workflow_run", {
+          p_run_id: runId,
+          p_status: "completed",
+          p_verification_report: report,
+        });
+
+        if (finalizeRes.success !== true || finalizeRes.status !== "completed") {
+          throw new Error(
+            "finalize_workflow_run: Run finalization did not confirm completed status.",
+          );
+        }
+
+        return {
+          status: "completed",
+          persistedToDatabase: true,
+          runId,
+          runNumber,
+          steps: traces,
+          report,
+          recovery: null,
+          gateStatus,
+        };
+      } catch (err: unknown) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : "Read-only workflow execution failed.";
+        const failedStep = finalizationAttempted
+          ? null
+          : plan.steps.find((s) => !completedOrders.includes(s.stepOrder)) ??
+            plan.steps[0] ??
+            null;
+
+        if (!finalizationAttempted && failedStep) {
+          traces.push({
+            stepOrder: failedStep.stepOrder,
+            actionId: failedStep.actionId,
+            actionName: failedStep.actionName,
+            status: "failed",
+            outputSummary: message,
+            verificationPassed: false,
+            verificationScope: "failed",
+            errorMessage: message,
+          });
+          appendSkippedRemainingSteps(
+            traces,
+            plan.steps,
+            completedOrders,
+            failedStep.stepOrder,
+          );
+        }
+
+        let finalizationSucceeded = false;
+        let finalizationError: string | undefined;
+        if (runId) {
+          if (!finalizationAttempted && failedStep) {
+            try {
+              await checkedWorkflowRpc(supabase, "record_workflow_step_result", {
+                p_run_id: runId,
+                p_step_order: failedStep.stepOrder,
+                p_status: "failed",
+                p_output_payload: { error: message },
+                p_verification_result: null,
+                p_error_message: message,
+              });
+            } catch {
+              // Best-effort step failure recording
+            }
+          }
+          try {
+            await checkedWorkflowRpc(supabase, "finalize_workflow_run", {
+              p_run_id: runId,
+              p_status: "failed",
+              p_verification_report: {
+                error: message,
+                completedStepOrders: completedOrders,
+              },
+              p_error_message: message,
+            });
+            finalizationSucceeded = true;
+          } catch (finalizeErr: unknown) {
+            finalizationError =
+              finalizeErr instanceof Error
+                ? finalizeErr.message
+                : "Failed to finalize failed read-only workflow run.";
+          }
+        }
+
+        const recovery = defaultPhase4RecoveryAdapter.recommendRecovery({
+          runId,
+          failedStepOrder: failedStep?.stepOrder ?? null,
+          actionId: failedStep?.actionId ?? "query_tasks",
+          errorMessage: message,
+          completedStepOrders: completedOrders,
+          finalizationFailed: finalizationAttempted,
+          originalIntent: intent,
+          actorRole,
+          currentSnapshot,
+        });
+
+        return {
+          status: "failed",
+          persistedToDatabase: Boolean(runId),
+          runId,
+          runNumber,
+          steps: traces,
+          report: null,
+          recovery,
+          partialExecution: {
+            hasPartialMutations: false,
+            committedMutationsCount: 0,
+            committedMutations: [],
+            failedStepOrder: failedStep?.stepOrder ?? null,
+            failedActionId: failedStep?.actionId ?? null,
+            finalizationSucceeded,
+            finalizationError,
+          },
+          error: finalizationError
+            ? `${message} (Finalization error: ${finalizationError})`
+            : message,
+          gateStatus,
+        };
       }
     }
 
+    // In-memory read-only path (viewer or Phase 3 RPCs not yet applied)
     for (const step of plan.steps) {
-      const summary = step.expectedPostcondition;
-      if (persisted && supabase && runId) {
-        await supabase.rpc("record_workflow_step_result", {
-          p_run_id: runId,
-          p_step_order: step.stepOrder,
-          p_status: "completed",
-          p_output_payload: {
-            matchedTasksCount: plan.matchedTasksCount,
-            summary,
-          },
-          p_verification_result: { verified: true },
-        });
-      }
       traces.push({
         stepOrder: step.stepOrder,
         actionId: step.actionId,
         actionName: step.actionName,
         status: "completed",
-        outputSummary: summary,
+        outputSummary:
+          step.actionId === "query_tasks"
+            ? `Matched ${plan.matchedTasksCount} task(s) in live snapshot ${currentSnapshot.snapshotDigest.slice(0, 8)}.`
+            : step.expectedPostcondition,
         verificationPassed: true,
+        verificationScope: "snapshot_grounded",
       });
     }
 
     const report = buildReadOnlyReport({
       plan,
       snapshot: currentSnapshot,
-      persistedRunId: runId,
-      runNumber,
+      persistedRunId: null,
+      runNumber: null,
     });
-
-    if (persisted && supabase && runId) {
-      await supabase.rpc("finalize_workflow_run", {
-        p_run_id: runId,
-        p_status: "completed",
-        p_verification_report: report,
-      });
-    }
 
     return {
       status: "completed",
-      persistedToDatabase: persisted,
-      runId,
-      runNumber,
+      persistedToDatabase: false,
+      runId: null,
+      runNumber: null,
       steps: traces,
       report,
       recovery: null,
@@ -423,7 +770,7 @@ export async function executeWorkflowPlan(params: {
     };
   }
 
-  // Mutating workflow path: strictly requires Supabase + Phase 3 RPCs + Manager + Gate
+  // Mutating workflow path: strictly requires Supabase + Phase 3 RPCs + Approval Secret + Gate
   if (!supabase) {
     return {
       status: "failed",
@@ -438,9 +785,67 @@ export async function executeWorkflowPlan(params: {
     };
   }
 
-  const { data: runCreated, error: createRunError } = await supabase.rpc(
-    "create_workflow_run",
-    {
+  const { data: authData, error: authError } = await supabase.auth.getUser();
+
+  if (authError || !authData.user) {
+    return {
+      status: "blocked_auth",
+      persistedToDatabase: false,
+      runId: null,
+      runNumber: null,
+      steps: [],
+      report: null,
+      recovery: null,
+      error: "Authenticated user required for workflow approval.",
+      gateStatus,
+    };
+  }
+
+  let approval: ReturnType<typeof createWorkflowApproval>;
+  try {
+    approval = createWorkflowApproval(
+      authData.user.id,
+      plan.snapshotDigest,
+      plan.steps.map((s) => ({
+        step_order: s.stepOrder,
+        action_id: s.actionId,
+        input_payload: s.inputPayload,
+      })),
+    );
+  } catch (signErr: unknown) {
+    const signMessage =
+      signErr instanceof Error
+        ? signErr.message
+        : "Failed to generate server-signed workflow approval.";
+    return {
+      status: "blocked_mutation_gate",
+      persistedToDatabase: false,
+      runId: null,
+      runNumber: null,
+      steps: [],
+      report: null,
+      recovery: defaultPhase4RecoveryAdapter.recommendRecovery({
+        runId: null,
+        failedStepOrder: 0,
+        actionId: "query_tasks",
+        errorMessage: signMessage,
+        completedStepOrders: [],
+        originalIntent: intent,
+        actorRole,
+        currentSnapshot,
+      }),
+      error: signMessage,
+      gateStatus,
+    };
+  }
+
+  let runId: string;
+  let runNumber: number;
+  try {
+    const runCreated = await checkedWorkflowRpc<{
+      run_id?: string;
+      run_number?: number;
+    }>(supabase, "create_workflow_run", {
       p_objective: plan.objective,
       p_parsed_intent: intent,
       p_plan_summary: {
@@ -453,6 +858,7 @@ export async function executeWorkflowPlan(params: {
       p_snapshot_digest: plan.snapshotDigest,
       p_requires_confirmation: true,
       p_confirmed: true,
+      ...approval,
       p_steps: plan.steps.map((s) => ({
         step_order: s.stepOrder,
         action_id: s.actionId,
@@ -462,10 +868,21 @@ export async function executeWorkflowPlan(params: {
         expected_postcondition: s.expectedPostcondition,
         cost: s.cost,
       })),
-    },
-  );
+    });
 
-  if (createRunError || !runCreated) {
+    if (!runCreated.run_id || typeof runCreated.run_number !== "number") {
+      throw new Error(
+        "create_workflow_run: Missing run_id or run_number in response.",
+      );
+    }
+
+    runId = runCreated.run_id;
+    runNumber = runCreated.run_number;
+  } catch (createErr: unknown) {
+    const message =
+      createErr instanceof Error
+        ? createErr.message
+        : "Failed to create workflow run.";
     return {
       status: "failed",
       persistedToDatabase: false,
@@ -477,26 +894,31 @@ export async function executeWorkflowPlan(params: {
         runId: null,
         failedStepOrder: 0,
         actionId: "query_tasks",
-        errorMessage:
-          createRunError?.message ?? "Failed to create workflow run.",
+        errorMessage: message,
         completedStepOrders: [],
         originalIntent: intent,
         actorRole,
         currentSnapshot,
       }),
-      error: createRunError?.message ?? "Failed to create workflow run.",
+      error: message,
       gateStatus,
     };
   }
 
-  const runId = (runCreated as { run_id: string }).run_id;
-  const runNumber = (runCreated as { run_number: number }).run_number;
-
   const traces: StepExecutionTrace[] = [];
   const auditEventIds: string[] = [];
   const completedOrders: number[] = [];
+  const committedMutations: CommittedMutationRecord[] = [];
+  const plannedStatusUpdates = plan.steps.filter(
+    (s) => s.actionId === "update_task_status",
+  );
   let verificationAssertions: VerificationAssertion[] = [];
+  let actualVerifiedAssignments = 0;
+  let actualVerifiedStatusUpdates = 0;
   let postSnapshot = currentSnapshot;
+  let currentFailedStepOrder: number | null = null;
+  let stepAlreadyRecordedAsFailed = false;
+  let finalizationAttempted = false;
 
   try {
     for (const step of plan.steps) {
@@ -505,7 +927,7 @@ export async function executeWorkflowPlan(params: {
         step.actionId === "inspect_team_capacity" ||
         step.actionId === "check_overloaded_members"
       ) {
-        await supabase.rpc("record_workflow_step_result", {
+        await checkedWorkflowRpc(supabase, "record_workflow_step_result", {
           p_run_id: runId,
           p_step_order: step.stepOrder,
           p_status: "completed",
@@ -513,7 +935,7 @@ export async function executeWorkflowPlan(params: {
             matchedTasksCount: plan.matchedTasksCount,
             snapshotDigest: currentSnapshot.snapshotDigest,
           },
-          p_verification_result: { verified: true },
+          p_verification_result: null,
         });
         completedOrders.push(step.stepOrder);
         traces.push({
@@ -521,8 +943,12 @@ export async function executeWorkflowPlan(params: {
           actionId: step.actionId,
           actionName: step.actionName,
           status: "completed",
-          outputSummary: step.expectedPostcondition,
+          outputSummary:
+            step.actionId === "query_tasks"
+              ? `Evaluated ${plan.matchedTasksCount} task(s) from snapshot ${currentSnapshot.snapshotDigest.slice(0, 8)}.`
+              : step.expectedPostcondition,
           verificationPassed: true,
+          verificationScope: "snapshot_grounded",
         });
         continue;
       }
@@ -531,28 +957,95 @@ export async function executeWorkflowPlan(params: {
         step.actionId === "assign_task" ||
         step.actionId === "reassign_task"
       ) {
-        const taskId = String(step.inputPayload.taskId);
-        const newAssigneeId = String(step.inputPayload.newAssigneeId);
-        const expectedUpdatedAt = String(step.inputPayload.expectedUpdatedAt);
-
-        const { data: assignRes, error: assignErr } = await supabase.rpc(
-          "execute_workflow_assignment",
-          {
-            p_run_id: runId,
-            p_step_order: step.stepOrder,
-            p_task_id: taskId,
-            p_new_assignee_id: newAssigneeId,
-            p_expected_updated_at: expectedUpdatedAt,
-          },
+        const taskId = String(step.inputPayload.taskId ?? "");
+        const taskIdentifier = String(
+          step.inputPayload.taskIdentifier ?? taskId,
+        );
+        const newAssigneeId = String(step.inputPayload.newAssigneeId ?? "");
+        const expectedUpdatedAt = String(
+          step.inputPayload.expectedUpdatedAt ?? "",
         );
 
-        if (assignErr) {
-          throw new Error(`Step ${step.stepOrder}: ${assignErr.message}`);
+        if (!taskId || !newAssigneeId || !expectedUpdatedAt) {
+          throw new Error(
+            `STALE_STATE: Step ${step.stepOrder} lacks taskId, newAssigneeId, or expectedUpdatedAt.`,
+          );
         }
 
-        const auditId = (assignRes as { audit_event_id?: string })
-          ?.audit_event_id;
-        if (auditId) auditEventIds.push(auditId);
+        // Single execution attempt: never automatically retry a mutation RPC
+        const assignRes = await checkedWorkflowRpc<{
+          success?: boolean;
+          task_id?: string;
+          identifier?: string;
+          new_assignee_id?: string;
+          audit_event_id?: string;
+          verification?: {
+            trusted_source?: string;
+            verified?: boolean;
+            persisted_assignee_id?: string;
+          };
+        }>(supabase, "execute_workflow_assignment", {
+          p_run_id: runId,
+          p_step_order: step.stepOrder,
+          p_task_id: taskId,
+          p_new_assignee_id: newAssigneeId,
+          p_expected_updated_at: expectedUpdatedAt,
+        });
+
+        if (
+          assignRes.success !== true ||
+          assignRes.task_id !== taskId ||
+          assignRes.new_assignee_id !== newAssigneeId ||
+          assignRes.verification?.verified !== true ||
+          assignRes.verification?.trusted_source !== "db_post_mutation_query" ||
+          typeof assignRes.audit_event_id !== "string" ||
+          assignRes.audit_event_id.length === 0
+        ) {
+          throw new Error(
+            `VERIFICATION_FAILED: Step ${step.stepOrder} assignment RPC did not return verified DB confirmation.`,
+          );
+        }
+
+        // Independently verify persisted assignment via fresh DB read-back
+        const verifiedSnapshot = await loadFreshSnapshot();
+        postSnapshot = verifiedSnapshot;
+        const verifiedTask = verifiedSnapshot.tasks.find(
+          (t) => t.id === taskId,
+        );
+        const verifiedMember = verifiedSnapshot.members.find(
+          (m) => m.id === newAssigneeId,
+        );
+
+        if (!verifiedTask || verifiedTask.assigneeId !== newAssigneeId) {
+          throw new Error(
+            `VERIFICATION_FAILED: Independent read-back for ${taskIdentifier} did not confirm assignee ${newAssigneeId}.`,
+          );
+        }
+
+        if (
+          verifiedMember &&
+          (verifiedMember.availability !== "available" ||
+            verifiedMember.isAssignable === false ||
+            verifiedMember.currentWorkload > verifiedMember.maxCapacity)
+        ) {
+          throw new Error(
+            `VERIFICATION_FAILED: Independent read-back detected capacity/availability invariant breach for ${verifiedMember.name}.`,
+          );
+        }
+
+        auditEventIds.push(assignRes.audit_event_id);
+        const outcomeSummary = verifiedMember
+          ? `Verified ${verifiedTask.identifier} assigned to ${verifiedMember.name} (${verifiedMember.currentWorkload}/${verifiedMember.maxCapacity} active tasks) in PostgreSQL.`
+          : `Verified ${verifiedTask.identifier} assigned to ${newAssigneeId} in PostgreSQL.`;
+
+        committedMutations.push({
+          stepOrder: step.stepOrder,
+          actionId: step.actionId,
+          taskId,
+          taskIdentifier: verifiedTask.identifier,
+          outcomeSummary,
+          auditEventId: assignRes.audit_event_id,
+        });
 
         completedOrders.push(step.stepOrder);
         traces.push({
@@ -560,55 +1053,104 @@ export async function executeWorkflowPlan(params: {
           actionId: step.actionId,
           actionName: step.actionName,
           status: "completed",
-          outputSummary: step.expectedPostcondition,
+          outputSummary: outcomeSummary,
           verificationPassed: true,
+          verificationScope: "db_verified",
         });
         continue;
       }
 
       if (step.actionId === "update_task_status") {
-        const taskId = String(step.inputPayload.taskId);
-        const newStatus = String(step.inputPayload.newStatus);
-        const expectedUpdatedAt = String(step.inputPayload.expectedUpdatedAt);
+        const taskId = String(step.inputPayload.taskId ?? "");
+        const taskIdentifier = String(
+          step.inputPayload.taskIdentifier ?? taskId,
+        );
+        const newStatus = String(step.inputPayload.newStatus ?? "");
+        const expectedUpdatedAt = String(
+          step.inputPayload.expectedUpdatedAt ?? "",
+        );
 
-        const { data: updated, error: updateErr } = await supabase
-          .from("tasks")
-          .update({ status: newStatus })
-          .eq("id", taskId)
-          .eq("updated_at", expectedUpdatedAt)
-          .select("id, status")
-          .maybeSingle();
-
-        if (updateErr) {
-          throw new Error(`Step ${step.stepOrder}: ${updateErr.message}`);
-        }
-        if (!updated) {
+        if (!taskId || !newStatus || !expectedUpdatedAt) {
           throw new Error(
-            `STALE_STATE: Task ${String(step.inputPayload.taskIdentifier)} was modified since planning or update denied.`,
+            `STALE_STATE: Step ${step.stepOrder} lacks taskId, newStatus, or expectedUpdatedAt.`,
           );
         }
 
-        await supabase.rpc("record_workflow_step_result", {
+        // Single execution attempt: never automatically retry a mutation RPC
+        const updated = await checkedWorkflowRpc<{
+          success?: boolean;
+          task_id?: string;
+          identifier?: string;
+          status?: string;
+          audit_event_id?: string;
+          verification?: {
+            trusted_source?: string;
+            verified?: boolean;
+            persisted_status?: string;
+          };
+        }>(supabase, "execute_workflow_status_update", {
           p_run_id: runId,
           p_step_order: step.stepOrder,
-          p_status: "completed",
-          p_output_payload: updated,
-          p_verification_result: { verified: true },
+          p_task_id: taskId,
+          p_new_status: newStatus,
+          p_expected_updated_at: expectedUpdatedAt,
         });
+
+        if (
+          updated.success !== true ||
+          updated.task_id !== taskId ||
+          updated.status !== newStatus ||
+          updated.verification?.verified !== true ||
+          updated.verification?.trusted_source !== "db_post_mutation_query"
+        ) {
+          throw new Error(
+            `VERIFICATION_FAILED: Step ${step.stepOrder} status update RPC did not return verified DB confirmation.`,
+          );
+        }
+
+        const verifiedSnapshot = await loadFreshSnapshot();
+        postSnapshot = verifiedSnapshot;
+        const verifiedTask = verifiedSnapshot.tasks.find(
+          (task) => task.id === taskId,
+        );
+
+        if (!verifiedTask || verifiedTask.status !== newStatus) {
+          throw new Error(
+            `VERIFICATION_FAILED: Independent read-back for ${taskIdentifier} did not confirm status '${newStatus}'.`,
+          );
+        }
+
+        const auditId =
+          typeof updated.audit_event_id === "string" &&
+          updated.audit_event_id.length > 0
+            ? updated.audit_event_id
+            : null;
+        if (auditId) auditEventIds.push(auditId);
+
+        const outcomeSummary = `Verified ${verifiedTask.identifier} status = ${verifiedTask.status} in PostgreSQL.`;
+        committedMutations.push({
+          stepOrder: step.stepOrder,
+          actionId: step.actionId,
+          taskId,
+          taskIdentifier: verifiedTask.identifier,
+          outcomeSummary,
+          auditEventId: auditId,
+        });
+
         completedOrders.push(step.stepOrder);
         traces.push({
           stepOrder: step.stepOrder,
           actionId: step.actionId,
           actionName: step.actionName,
           status: "completed",
-          outputSummary: step.expectedPostcondition,
+          outputSummary: outcomeSummary,
           verificationPassed: true,
+          verificationScope: "db_verified",
         });
         continue;
       }
 
       if (step.actionId === "verify_workflow_outcomes") {
-        // Re-read live DB state after mutations
         postSnapshot = await loadFreshSnapshot();
         const postTaskById = new Map<string, Task>(
           postSnapshot.tasks.map((t) => [t.id, t]),
@@ -617,12 +1159,22 @@ export async function executeWorkflowPlan(params: {
           postSnapshot.members.map((m) => [m.id, m]),
         );
 
-        const assignmentChecksPassed = plan.plannedAssignments.every((a) => {
+        actualVerifiedAssignments = plan.plannedAssignments.filter((a) => {
           const liveTask = postTaskById.get(a.taskId);
           return liveTask?.assigneeId === a.targetAssigneeId;
-        });
+        }).length;
 
-        const capacityInvariantPassed = plan.plannedAssignments.every((a) => {
+        actualVerifiedStatusUpdates = plannedStatusUpdates.filter((s) => {
+          const liveTask = postTaskById.get(String(s.inputPayload.taskId));
+          return liveTask?.status === String(s.inputPayload.newStatus);
+        }).length;
+
+        const assignmentChecksPassed =
+          actualVerifiedAssignments === plan.plannedAssignments.length;
+        const statusChecksPassed =
+          actualVerifiedStatusUpdates === plannedStatusUpdates.length;
+
+        const assignmentCapacityOk = plan.plannedAssignments.every((a) => {
           const liveMember = postMemberById.get(a.targetAssigneeId);
           return (
             liveMember !== undefined &&
@@ -632,14 +1184,37 @@ export async function executeWorkflowPlan(params: {
           );
         });
 
+        const reopenedCapacityOk = plannedStatusUpdates.every((s) => {
+          const prevStatus = String(s.inputPayload.previousStatus ?? "");
+          const newStatus = String(s.inputPayload.newStatus ?? "");
+          if (prevStatus !== "completed" || newStatus === "completed") {
+            return true;
+          }
+          const liveTask = postTaskById.get(String(s.inputPayload.taskId));
+          if (!liveTask?.assigneeId) return true;
+          const liveMember = postMemberById.get(liveTask.assigneeId);
+          return (
+            liveMember !== undefined &&
+            liveMember.availability === "available" &&
+            liveMember.isAssignable !== false &&
+            liveMember.currentWorkload <= liveMember.maxCapacity
+          );
+        });
+
+        const capacityInvariantPassed =
+          assignmentCapacityOk && reopenedCapacityOk;
+
+        const totalPlannedMutations =
+          plan.plannedAssignments.length + plannedStatusUpdates.length;
+
         verificationAssertions = [
           {
             id: "POST-01",
             label: "Persisted assignment state matches plan",
             passed: assignmentChecksPassed,
             details: assignmentChecksPassed
-              ? `Verified ${plan.plannedAssignments.length} task assignment(s) in PostgreSQL.`
-              : "One or more planned task assignments did not match post-execution DB state.",
+              ? `Verified ${actualVerifiedAssignments}/${plan.plannedAssignments.length} task assignment(s) in PostgreSQL.`
+              : `Only ${actualVerifiedAssignments}/${plan.plannedAssignments.length} planned task assignment(s) matched post-execution DB state.`,
           },
           {
             id: "POST-02",
@@ -652,32 +1227,61 @@ export async function executeWorkflowPlan(params: {
           {
             id: "POST-03",
             label: "Atomic audit trail recorded",
-            passed: auditEventIds.length >= plan.plannedAssignments.length,
-            details: `Recorded ${auditEventIds.length} atomic audit event(s) in audit_logs.`,
+            passed: auditEventIds.length >= totalPlannedMutations,
+            details: `Recorded ${auditEventIds.length}/${totalPlannedMutations} atomic audit event(s) in audit_logs.`,
           },
         ];
 
+        if (plannedStatusUpdates.length > 0) {
+          verificationAssertions.push({
+            id: "POST-04",
+            label: "Persisted status transitions match plan",
+            passed: statusChecksPassed,
+            details: statusChecksPassed
+              ? `Verified ${actualVerifiedStatusUpdates}/${plannedStatusUpdates.length} task status update(s) in PostgreSQL.`
+              : `Only ${actualVerifiedStatusUpdates}/${plannedStatusUpdates.length} task status update(s) matched post-execution DB state.`,
+          });
+        }
+
         const allPassed = verificationAssertions.every((a) => a.passed);
 
-        await supabase.rpc("record_workflow_step_result", {
+        const verifyRes = await checkedWorkflowRpc<{
+          success?: boolean;
+          verification?: {
+            trusted_source?: string;
+            verified?: boolean;
+          };
+        }>(supabase, "record_workflow_step_result", {
           p_run_id: runId,
           p_step_order: step.stepOrder,
           p_status: allPassed ? "completed" : "failed",
           p_output_payload: {
             assertions: verificationAssertions,
             snapshotDigestAfter: postSnapshot.snapshotDigest,
+            verifiedAssignments: actualVerifiedAssignments,
+            verifiedStatusUpdates: actualVerifiedStatusUpdates,
           },
-          p_verification_result: {
-            verified: allPassed,
-            assertions: verificationAssertions,
-          },
+          p_verification_result: null,
           p_error_message: allPassed
             ? null
             : "Post-execution verification assertion failed.",
         });
 
         if (!allPassed) {
-          throw new Error("Verification assertion failed on live DB state.");
+          currentFailedStepOrder = step.stepOrder;
+          stepAlreadyRecordedAsFailed = true;
+          throw new Error(
+            "VERIFICATION_FAILED: Verification assertion failed on live DB state.",
+          );
+        }
+
+        if (
+          verifyRes.verification?.trusted_source !== "db_sql_verifier" ||
+          verifyRes.verification?.verified !== true
+        ) {
+          throw new Error(
+            "VERIFICATION_FAILED: SQL verifier did not confirm post-mutation verification.",
+          );
         }
 
         completedOrders.push(step.stepOrder);
@@ -686,22 +1290,24 @@ export async function executeWorkflowPlan(params: {
           actionId: step.actionId,
           actionName: step.actionName,
           status: "completed",
-          outputSummary: step.expectedPostcondition,
+          outputSummary: `DB & snapshot verified ${actualVerifiedAssignments} assignment(s) and ${actualVerifiedStatusUpdates} status update(s) with zero capacity overflow.`,
           verificationPassed: true,
+          verificationScope: "db_verified",
         });
         continue;
       }
 
       if (step.actionId === "generate_verified_report") {
-        await supabase.rpc("record_workflow_step_result", {
+        await checkedWorkflowRpc(supabase, "record_workflow_step_result", {
           p_run_id: runId,
           p_step_order: step.stepOrder,
           p_status: "completed",
           p_output_payload: {
             assertionsCount: verificationAssertions.length,
-            assignmentsVerified: plan.plannedAssignments.length,
+            assignmentsVerified: actualVerifiedAssignments,
+            statusUpdatesVerified: actualVerifiedStatusUpdates,
           },
-          p_verification_result: { verified: true },
+          p_verification_result: null,
         });
         completedOrders.push(step.stepOrder);
         traces.push({
@@ -709,8 +1315,9 @@ export async function executeWorkflowPlan(params: {
           actionId: step.actionId,
           actionName: step.actionName,
           status: "completed",
-          outputSummary: step.expectedPostcondition,
+          outputSummary: `Compiled report grounded in ${actualVerifiedAssignments} verified assignment(s) and ${actualVerifiedStatusUpdates} verified status update(s).`,
           verificationPassed: true,
+          verificationScope: "db_verified",
         });
       }
     }
@@ -725,23 +1332,36 @@ export async function executeWorkflowPlan(params: {
       matchedTasksCount: plan.matchedTasksCount,
       overdueMatchedCount: plan.matchedTasks.filter((t) => t.isOverdue).length,
       assignmentsAttempted: plan.plannedAssignments.length,
-      assignmentsVerified: plan.plannedAssignments.length,
+      assignmentsVerified: actualVerifiedAssignments,
+      statusUpdatesAttempted: plannedStatusUpdates.length,
+      statusUpdatesVerified: actualVerifiedStatusUpdates,
       skippedCount: plan.skippedTasks.length,
       unassignedDueToCapacityCount: plan.unassignedDueToCapacity.length,
+      verificationScope: "db_verified_mutations",
       assertions: verificationAssertions,
       auditEventIds,
       summaryLines: [
         `Workflow Run #${runNumber} completed and verified against PostgreSQL.`,
-        `Matched ${plan.matchedTasksCount} task(s); verified ${plan.plannedAssignments.length} assignment(s) without exceeding capacity.`,
+        `Matched ${plan.matchedTasksCount} task(s); verified ${actualVerifiedAssignments}/${plan.plannedAssignments.length} assignment(s) and ${actualVerifiedStatusUpdates}/${plannedStatusUpdates.length} status update(s) without exceeding capacity.`,
         `Skipped ${plan.skippedTasks.length} already-assigned/excluded task(s); ${plan.unassignedDueToCapacity.length} blocked by capacity.`,
       ],
     };
 
-    await supabase.rpc("finalize_workflow_run", {
+    finalizationAttempted = true;
+    const finalizeRes = await checkedWorkflowRpc<{
+      success?: boolean;
+      status?: string;
+    }>(supabase, "finalize_workflow_run", {
       p_run_id: runId,
       p_status: "completed",
       p_verification_report: report,
     });
+
+    if (finalizeRes.success !== true || finalizeRes.status !== "completed") {
+      throw new Error(
+        "finalize_workflow_run: Run finalization did not confirm completed status.",
+      );
+    }
 
     return {
       status: "completed",
@@ -751,47 +1371,128 @@ export async function executeWorkflowPlan(params: {
       steps: traces,
       report,
       recovery: null,
+      partialExecution: {
+        hasPartialMutations: false,
+        committedMutationsCount: committedMutations.length,
+        committedMutations,
+        failedStepOrder: null,
+        failedActionId: null,
+        finalizationSucceeded: true,
+      },
       gateStatus,
     };
   } catch (err: unknown) {
     const message =
       err instanceof Error ? err.message : "Workflow execution failed";
-    const failedStep =
-      plan.steps.find((s) => !completedOrders.includes(s.stepOrder)) ??
-      plan.steps[0];
+
+    const failedStep = finalizationAttempted
+      ? null
+      : plan.steps.find((s) =>
+          currentFailedStepOrder !== null
+            ? s.stepOrder === currentFailedStepOrder
+            : !completedOrders.includes(s.stepOrder),
+        ) ??
+        plan.steps[0] ??
+        null;
+
+    if (!finalizationAttempted && failedStep) {
+      traces.push({
+        stepOrder: failedStep.stepOrder,
+        actionId: failedStep.actionId,
+        actionName: failedStep.actionName,
+        status: "failed",
+        outputSummary: message,
+        verificationPassed: false,
+        verificationScope: "failed",
+        errorMessage: message,
+      });
+      appendSkippedRemainingSteps(
+        traces,
+        plan.steps,
+        completedOrders,
+        failedStep.stepOrder,
+      );
+
+      if (!stepAlreadyRecordedAsFailed) {
+        try {
+          await checkedWorkflowRpc(supabase, "record_workflow_step_result", {
+            p_run_id: runId,
+            p_step_order: failedStep.stepOrder,
+            p_status: "failed",
+            p_output_payload: {
+              error: message,
+              committedMutationsCount: committedMutations.length,
+            },
+            p_verification_result: null,
+            p_error_message: message,
+          });
+        } catch {
+          // Best-effort step failure persistence; never mask primary failure or committed mutations
+        }
+      }
+    }
 
     const recovery = defaultPhase4RecoveryAdapter.recommendRecovery({
       runId,
-      failedStepOrder: failedStep?.stepOrder ?? 1,
+      failedStepOrder: failedStep?.stepOrder ?? null,
       actionId: failedStep?.actionId ?? "assign_task",
       errorMessage: message,
       completedStepOrders: completedOrders,
+      committedTaskIds: committedMutations.map((m) => m.taskId),
+      finalizationFailed: finalizationAttempted,
       originalIntent: intent,
       actorRole,
       currentSnapshot: postSnapshot,
     });
 
-    await supabase.rpc("finalize_workflow_run", {
-      p_run_id: runId,
-      p_status: "failed",
-      p_verification_report: {
-        error: message,
-        recovery,
-        completedStepOrders: completedOrders,
-      },
-      p_error_message: message,
-    });
+    let finalizationSucceeded = false;
+    let finalizationError: string | undefined;
+
+    try {
+      await checkedWorkflowRpc(supabase, "finalize_workflow_run", {
+        p_run_id: runId,
+        p_status: "failed",
+        p_verification_report: {
+          error: message,
+          recovery,
+          completedStepOrders: completedOrders,
+          committedMutations,
+        },
+        p_error_message: message,
+      });
+      finalizationSucceeded = true;
+    } catch (finalizeErr: unknown) {
+      finalizationError =
+        finalizeErr instanceof Error
+          ? finalizeErr.message
+          : "finalize_workflow_run failed";
+    }
+
+    const combinedError = finalizationError
+      ? `${message} (Finalization failed: ${finalizationError})`
+      : message;
 
     return {
       status:
-        recovery.failureCode === "STALE_STATE" ? "stale_state" : "failed",
+        !finalizationAttempted && recovery.failureCode === "STALE_STATE"
+          ? "stale_state"
+          : "failed",
       persistedToDatabase: true,
       runId,
       runNumber,
       steps: traces,
       report: null,
       recovery,
-      error: message,
+      partialExecution: {
+        hasPartialMutations: committedMutations.length > 0,
+        committedMutationsCount: committedMutations.length,
+        committedMutations,
+        failedStepOrder: failedStep?.stepOrder ?? null,
+        failedActionId: failedStep?.actionId ?? null,
+        finalizationSucceeded,
+        finalizationError,
+      },
+      error: combinedError,
       gateStatus,
     };
   }

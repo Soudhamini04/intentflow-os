@@ -17,6 +17,11 @@ import {
   type WorkflowPlan,
 } from "@/lib/intent/planner";
 import {
+  compareWorkflowPlans,
+  defaultPhase4RecoveryAdapter,
+  type PlanComparisonResult,
+} from "@/lib/intent/recovery";
+import {
   IntentConstraintOverridesSchema,
   InterpretObjectiveInputSchema,
   InterpretedIntentSchema,
@@ -34,6 +39,7 @@ export type IntentPlanningResponse = {
   intent?: InterpretedIntent;
   plan?: WorkflowPlan;
   gateStatus?: MutationGateStatus;
+  planComparison?: PlanComparisonResult;
   actor?: {
     role: Role;
     isAuthenticated: boolean;
@@ -196,6 +202,84 @@ export async function replanWithOverridesAction(input: {
   };
 }
 
+export async function replanFromFreshStateAction(input: {
+  baseIntent: InterpretedIntent;
+  previousPlan?: Pick<WorkflowPlan, "planDigest" | "steps" | "hasMutations">;
+  overrides?: IntentConstraintOverrides;
+}): Promise<IntentPlanningResponse> {
+  const validatedIntent = InterpretedIntentSchema.safeParse(input.baseIntent);
+  if (!validatedIntent.success) {
+    return {
+      success: false,
+      error: "Invalid base intent payload for fresh-state replanning.",
+    };
+  }
+
+  const validatedOverrides = IntentConstraintOverridesSchema.safeParse(
+    input.overrides ?? {},
+  );
+  if (!validatedOverrides.success) {
+    return {
+      success: false,
+      error: "Invalid constraint overrides.",
+    };
+  }
+
+  const [{ referenceDate }, workspace, userContext, supabase] =
+    await Promise.all([
+      getRequestTimeContext(),
+      getWorkspaceData(),
+      getCurrentUserContext(),
+      createClient(),
+    ]);
+
+  if (workspace.error) {
+    return {
+      success: false,
+      error: workspace.error,
+    };
+  }
+
+  const effectiveIntent = applyIntentOverrides(
+    validatedIntent.data,
+    validatedOverrides.data,
+  );
+
+  const freshSnapshot = buildWorkspaceSnapshot({
+    projects: workspace.projects,
+    tasks: workspace.tasks,
+    members: workspace.members,
+    referenceDate,
+  });
+
+  const nextPlan = planShortestValidWorkflow({
+    intent: effectiveIntent,
+    snapshot: freshSnapshot,
+    actorRole: userContext.role,
+    currentMemberId: userContext.profile?.teamMemberId ?? null,
+    maxAssignments: validatedOverrides.data.maxAssignments,
+  });
+
+  const gateStatus = await checkMutationGateStatus(supabase);
+  const planComparison = input.previousPlan
+    ? compareWorkflowPlans(input.previousPlan, nextPlan)
+    : undefined;
+
+  return {
+    success: true,
+    intent: effectiveIntent,
+    plan: nextPlan,
+    gateStatus,
+    planComparison,
+    actor: {
+      role: userContext.role,
+      isAuthenticated: userContext.isAuthenticated,
+      hasActiveProfile: Boolean(userContext.profile),
+      email: userContext.user?.email ?? null,
+    },
+  };
+}
+
 export async function executePlannedWorkflowAction(input: {
   intent: InterpretedIntent;
   planDigest: string;
@@ -262,15 +346,36 @@ export async function executePlannedWorkflowAction(input: {
 
   // Override plan.snapshotDigest with caller's expectedSnapshotDigest if caller's snapshot
   // differed from currentSnapshot so stale-state detection catches drift cleanly.
-  const planWithExpectedSnapshot: WorkflowPlan =
-    currentSnapshot.snapshotDigest !== parsed.data.expectedSnapshotDigest
-      ? {
-          ...plan,
-          snapshotDigest: parsed.data.expectedSnapshotDigest,
-          planDigest: parsed.data.planDigest,
-        }
-      : plan;
+  if (
+    currentSnapshot.snapshotDigest !== parsed.data.expectedSnapshotDigest ||
+    plan.planDigest !== parsed.data.planDigest
+  ) {
+    const gateStatus = await checkMutationGateStatus(supabase);
+    const staleMessage =
+      "STALE_STATE: The workspace or workflow plan has changed since preview. Refresh the plan and confirm the updated actions before executing.";
+    return {
+      status: "stale_state",
+      persistedToDatabase: false,
+      runId: null,
+      runNumber: null,
+      steps: [],
+      report: null,
+      recovery: defaultPhase4RecoveryAdapter.recommendRecovery({
+        runId: null,
+        failedStepOrder: 1,
+        actionId: plan.steps[0]?.actionId ?? "query_tasks",
+        errorMessage: staleMessage,
+        completedStepOrders: [],
+        originalIntent: effectiveIntent,
+        actorRole: userContext.role,
+        currentSnapshot,
+      }),
+      error: staleMessage,
+      gateStatus,
+    };
+  }
 
+  const planWithExpectedSnapshot: WorkflowPlan = plan;
   const result = await executeWorkflowPlan({
     supabase,
     intent: effectiveIntent,
@@ -282,6 +387,9 @@ export async function executePlannedWorkflowAction(input: {
     confirmedPlanDigest: parsed.data.planDigest,
     loadFreshSnapshot: async () => {
       const fresh = await getWorkspaceData();
+      if (fresh.error) {
+         throw new Error("Unable to verify fresh workspace state.");
+}
       return buildWorkspaceSnapshot({
         projects: fresh.projects,
         tasks: fresh.tasks,
