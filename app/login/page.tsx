@@ -174,9 +174,9 @@ function LoginForm() {
           </div>
         </div>
 
-        {/* Demo Indicator */}
-        <p className="mt-4 text-center font-mono text-[11px] text-muted">
-          SpectoV Workspace · Demo Mode
+        {/* Workspace Brand Footer */}
+        <p className="mt-4 text-center text-[11px] text-muted">
+          IntentFlow OS · SpectoV SNH&apos;26 Workspace
         </p>
       </div>
     </div>

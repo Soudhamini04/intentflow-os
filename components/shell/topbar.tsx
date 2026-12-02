@@ -55,11 +55,11 @@ export function Topbar({ mobileOpen, onOpenMobile }: TopbarProps) {
       </nav>
       <div className="flex shrink-0 items-center gap-2">
         <span
-          title="SpectoV SNH'26 Workspace · Demo Mode Active"
-          className="hidden items-center gap-1.5 rounded-[4px] border border-line bg-surface px-2 py-1 text-[11px] text-muted sm:inline-flex"
+          title="IntentFlow OS · SpectoV SNH'26 Workspace"
+          className="hidden items-center gap-1.5 rounded-[4px] border border-line bg-surface px-2.5 py-1 text-[11px] font-medium text-muted sm:inline-flex"
         >
           <span className="size-1.5 rounded-full bg-accent" />
-          SpectoV · Demo Mode
+          IntentFlow OS · SpectoV SNH&apos;26
         </span>
         <button
           type="button"
@@ -72,13 +72,13 @@ export function Topbar({ mobileOpen, onOpenMobile }: TopbarProps) {
             }
           }}
           className={cn(
-            "flex items-center gap-1.5 rounded-[4px] border border-line bg-surface px-2 py-1 font-mono text-[11px] text-muted hover:border-accent/40 hover:text-ink",
+            "flex items-center gap-1.5 rounded-[4px] border border-line bg-surface px-2 py-1 text-[11px] text-muted hover:border-accent/40 hover:text-ink",
             focusRing,
           )}
           title="Trigger Intent Command Center (Ctrl+K or Cmd+K)"
         >
           <span className="hidden md:inline">Command</span>
-          <kbd className="rounded bg-surface-elevated px-1 py-0.5 text-[10px] text-ink">
+          <kbd className="rounded bg-surface-elevated px-1 py-0.5 font-mono text-[10px] text-ink">
             {typeof navigator !== "undefined" &&
             /Mac|iPod|iPhone|iPad/.test(navigator.userAgent)
               ? "⌘K"

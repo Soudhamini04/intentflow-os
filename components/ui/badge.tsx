@@ -1,5 +1,13 @@
+import { Ban, CheckCircle2, Clock, SkipForward, XCircle } from "lucide-react";
 import { cn } from "@/lib/cn";
-import type { Availability, Priority, Role, TaskStatus } from "@/lib/types";
+import type {
+  Availability,
+  Priority,
+  Role,
+  TaskStatus,
+  WorkflowStatus,
+  WorkflowStepStatus,
+} from "@/lib/types";
 
 export function PriorityBadge({ priority }: { priority: Priority }) {
   const configs: Record<
@@ -37,7 +45,7 @@ export function PriorityBadge({ priority }: { priority: Priority }) {
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1.5 rounded-[4px] border px-2 py-0.5 font-mono text-[11px] leading-4 font-medium",
+        "inline-flex items-center gap-1.5 whitespace-nowrap rounded-[4px] border px-2 py-0.5 text-[11px] leading-4 font-medium",
         config.bgClass,
         config.textClass,
       )}
@@ -85,7 +93,7 @@ export function StatusBadge({ status }: { status: TaskStatus }) {
   return (
     <span
       className={cn(
-        "inline-flex items-center rounded-[4px] border px-2 py-0.5 font-mono text-[11px] leading-4 font-medium",
+        "inline-flex items-center whitespace-nowrap rounded-[4px] border px-2 py-0.5 text-[11px] leading-4 font-medium",
         config.bgClass,
         config.textClass,
       )}
@@ -126,7 +134,7 @@ export function AvailabilityBadge({
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1.5 rounded-[4px] border border-line bg-surface px-2 py-0.5 font-mono text-[11px] leading-4",
+        "inline-flex items-center gap-1.5 whitespace-nowrap rounded-[4px] border border-line bg-surface px-2 py-0.5 text-[11px] leading-4 font-medium",
         config.textClass,
       )}
     >
@@ -144,8 +152,120 @@ export function RoleBadge({ role }: { role: Role }) {
   };
 
   return (
-    <span className="inline-flex items-center rounded-[4px] border border-line bg-surface px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wider text-muted">
+    <span className="inline-flex items-center whitespace-nowrap rounded-[4px] border border-line bg-surface px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider text-muted">
       {labels[role]}
+    </span>
+  );
+}
+
+export function WorkflowStatusBadge({
+  status,
+  compact = false,
+}: {
+  status: WorkflowStatus;
+  compact?: boolean;
+}) {
+  const configs: Record<
+    WorkflowStatus,
+    {
+      label: string;
+      icon: typeof CheckCircle2;
+      className: string;
+    }
+  > = {
+    completed: {
+      label: "Completed",
+      icon: CheckCircle2,
+      className: "border-success/30 bg-success/15 text-success",
+    },
+    failed: {
+      label: "Failed",
+      icon: XCircle,
+      className: "border-error/30 bg-error/15 text-error",
+    },
+    planning: { label: "Planning", icon: Clock, className: "border-line bg-surface text-muted" },
+    cancelled: {
+      label: "Cancelled",
+      icon: Ban,
+      className: "border-line bg-surface text-muted",
+    },
+    running: {
+      label: "Running",
+      icon: Clock,
+      className: "border-warning/30 bg-warning/15 text-warning",
+    },
+    pending: {
+      label: "Pending",
+      icon: Clock,
+      className: "border-warning/30 bg-warning/15 text-warning",
+    },
+  };
+
+  const config = configs[status];
+  const Icon = config.icon;
+
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1 whitespace-nowrap rounded-[4px] border font-medium leading-4",
+        compact ? "px-1.5 py-0.5 text-[10px]" : "px-2 py-0.5 text-[11px]",
+        config.className,
+      )}
+    >
+      <Icon className="size-3 shrink-0" />
+      <span>{config.label}</span>
+    </span>
+  );
+}
+
+export function StepStatusBadge({ status }: { status: WorkflowStepStatus }) {
+  const configs: Record<
+    WorkflowStepStatus,
+    {
+      label: string;
+      icon: typeof CheckCircle2;
+      className: string;
+    }
+  > = {
+    completed: {
+      label: "Completed",
+      icon: CheckCircle2,
+      className: "text-success",
+    },
+    failed: {
+      label: "Failed",
+      icon: XCircle,
+      className: "text-error",
+    },
+    skipped: {
+      label: "Skipped",
+      icon: SkipForward,
+      className: "text-muted",
+    },
+    running: {
+      label: "Running",
+      icon: Clock,
+      className: "text-warning",
+    },
+    pending: {
+      label: "Pending",
+      icon: Clock,
+      className: "text-warning",
+    },
+  };
+
+  const config = configs[status];
+  const Icon = config.icon;
+
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1 whitespace-nowrap text-[10px] font-medium",
+        config.className,
+      )}
+    >
+      <Icon className="size-3 shrink-0" />
+      <span>{config.label}</span>
     </span>
   );
 }

@@ -36,8 +36,8 @@ export function CommandCenter() {
             <h2 className="text-[14px] font-medium text-ink">
               Intent Command Center
             </h2>
-            <span className="rounded-[4px] border border-line bg-surface-elevated px-1.5 py-0.5 font-mono text-[10px] text-muted">
-              Phase 1 · Staging
+            <span className="rounded-[4px] border border-line bg-surface-elevated px-2 py-0.5 text-[10px] font-medium text-muted">
+              Intent Staging
             </span>
           </div>
           <p className="mt-1 text-[12px] text-muted">
@@ -45,9 +45,9 @@ export function CommandCenter() {
             are routed to the intent pipeline for inspection.
           </p>
         </div>
-        <div className="mt-2 flex items-center gap-1.5 font-mono text-[11px] text-muted sm:mt-0">
+        <div className="mt-2 flex items-center gap-1.5 text-[11px] text-muted sm:mt-0">
           <span>Focus:</span>
-          <kbd className="rounded border border-line bg-surface-elevated px-1.5 py-0.5 text-[10px] text-ink">
+          <kbd className="rounded border border-line bg-surface-elevated px-1.5 py-0.5 font-mono text-[10px] text-ink">
             {typeof navigator !== "undefined" &&
             /Mac|iPod|iPhone|iPad/.test(navigator.userAgent)
               ? "⌘K"
@@ -90,8 +90,8 @@ export function CommandCenter() {
 
       {/* Contextual Example Objectives */}
       <div className="mt-4">
-        <div className="flex items-center justify-between">
-          <span className="font-mono text-[11px] uppercase tracking-wider text-muted">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] font-medium uppercase tracking-wider text-muted">
             Contextual Objectives
           </span>
           <span className="text-[11px] text-muted">Click to populate</span>

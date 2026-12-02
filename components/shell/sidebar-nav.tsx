@@ -68,7 +68,7 @@ export function SidebarNav({
             <p
               id={labelId}
               className={cn(
-                "px-2 font-mono text-[11px] leading-4 text-muted",
+                "px-2 text-[11px] font-medium uppercase tracking-wider leading-4 text-muted",
                 collapsed && "sr-only",
               )}
             >

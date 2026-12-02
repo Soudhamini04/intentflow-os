@@ -64,7 +64,7 @@ export function MetricsGrid({ metrics }: MetricsGridProps) {
                   {card.value}
                 </span>
                 {card.isAlert && (
-                  <span className="rounded bg-error/10 px-1.5 py-0.5 font-mono text-[10px] text-error">
+                  <span className="rounded bg-error/10 px-1.5 py-0.5 text-[10px] font-medium text-error">
                     Attention Required
                   </span>
                 )}

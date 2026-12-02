@@ -31,7 +31,7 @@ async function WorkspaceStatusBadge() {
       <span className="text-[11px]">
         {isPersisted
           ? "Persisted Database Active"
-          : "SpectoV Workspace · Demo Mode"}
+          : "IntentFlow OS Workspace · Demo Mode"}
       </span>
     </div>
   );
@@ -135,7 +135,7 @@ export default function OverviewPage() {
         <div>
           <div className="flex items-center gap-2">
             <h1 className="text-xl font-medium tracking-tight text-ink">
-              SpectoV Workspace Overview
+              Workspace Overview
             </h1>
             <span className="rounded-[4px] border border-line bg-surface-elevated px-2 py-0.5 font-mono text-[11px] text-muted">
               SNH&apos;26 Edition

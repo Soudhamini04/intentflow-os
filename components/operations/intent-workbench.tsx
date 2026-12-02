@@ -281,7 +281,7 @@ export function IntentWorkbench({
                 {actorEmail
                   ? `Signed in as ${actorEmail}. `
                   : "Unauthenticated / offline preview context. "}
-                {gateStatus.reason}
+                {isAuthenticated && hasActiveProfile && actorRole === "viewer" ? "Inspection and reporting permitted. Database mutations are restricted." : gateStatus.reason}
               </p>
             </div>
           </div>
@@ -290,14 +290,13 @@ export function IntentWorkbench({
             <span
               className={cn(
                 "inline-flex items-center gap-1.5 rounded-[4px] border px-2.5 py-1 font-mono text-[11px]",
-                gateStatus.liveMutationsEnabled
-                  ? "border-success/30 bg-success/10 text-success"
+                gateStatus.liveMutationsEnabled && isAuthenticated && hasActiveProfile && actorRole === "manager" ? "border-success/30 bg-success/10 text-success"
                   : "border-warning/30 bg-warning/10 text-warning",
               )}
             >
               <Lock className="size-3" />
               {gateStatus.liveMutationsEnabled
-                ? "Live Mutations: Enabled & Verified"
+                ? (!isAuthenticated || !hasActiveProfile ? "Mutation Access: Restricted" : actorRole === "viewer" ? "Read-Only Access" : actorRole === "member" ? "Restricted Mutation Access" : "Live Mutations: Enabled")
                 : "Mutation Gate: Verification Required"}
             </span>
           </div>
