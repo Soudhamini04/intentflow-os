@@ -388,6 +388,58 @@ AI-assisted implementation was iteratively reviewed and evaluated through compil
 - Formal usability studies.
 - Additional external application integrations.
 
+
+---
+
+## 17. Live Deployment
+
+- Live Application: https://intentflow-os-1s8h.vercel.app
+- Source Code: https://github.com/Soudhamini04/intentflow-os
+- Hosting: Vercel
+- Database: Supabase PostgreSQL
+- Demo Access: Credentials provided privately to evaluators.
+
+## 18. Production Execution Evidence
+
+On December 3, 2026, IntentFlow OS successfully executed
+Workflow Run #8 from the deployed production application.
+
+| Metric | Verified Result |
+|---|---|
+| Workflow status | Completed |
+| Completed steps | 5/5 |
+| Matched overdue tasks | 8 |
+| Assignments attempted | 1 |
+| Assignments verified | 1 |
+| Skipped tasks | 7 |
+| New capacity violations | 0 |
+| Atomic assignment audit events | 1 |
+| Post-execution assertions passed | 3/3 |
+
+The workflow assigned WIE-105 to Elena Rostova,
+increasing her workload from 2/4 to 3/4.
+
+### Persisted Evidence
+
+- Workflow Run: #8
+- Run ID: 7ae05c4c-2d84-4369-915c-5876424ad1ab
+- Audit Event ID: c2a6cf9d-31a8-4fda-98ba-07116f6d0251
+- Verification Scope: db_verified_mutations
+
+The assignment audit event was independently confirmed
+through a read-only PostgreSQL query.
+
+The demonstration dataset was subsequently restored
+without deleting workflow history or audit evidence.
+
+An initial production approval-signature mismatch was
+resolved through environment configuration correction
+and redeployment, without disabling signature validation.
+
+This production execution is separate from the
+December 2 preliminary interaction benchmark.
+
+
 ---
 
 **IntentFlow OS — From Intent to Verified Action**
