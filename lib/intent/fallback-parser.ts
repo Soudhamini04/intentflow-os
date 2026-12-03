@@ -23,6 +23,101 @@ const PROJECT_ALIASES: Array<{ key: string; patterns: RegExp[] }> = [
   },
 ];
 
+function enforceProjectScope(
+  intent: InterpretedIntent,
+  overrides?: IntentConstraintOverrides,
+): InterpretedIntent {
+  const unresolvedReference =
+    /\b(?:that|this|the|same|current|previous|selected)\s+project\b/i.test(
+      intent.rawObjective,
+    );
+
+  if (!unresolvedReference) return intent;
+
+  const explicitProjects = PROJECT_ALIASES.filter((project) =>
+    project.patterns.some((pattern) =>
+      pattern.test(intent.rawObjective),
+    ),
+  ).map((project) => project.key);
+
+  const selectedProject =
+    overrides?.projectKeyFilter?.trim().toUpperCase();
+
+  const validSelection = PROJECT_ALIASES.some(
+    (project) => project.key === selectedProject,
+  );
+
+  const ambiguities = intent.ambiguities.filter(
+    (item) => item.code !== "UNRESOLVED_PROJECT_REFERENCE",
+  );
+
+  const clarifications = intent.clarifications.filter(
+    (item) => item.id !== "project_scope_clarification",
+  );
+
+  if (validSelection || explicitProjects.length === 1) {
+    return InterpretedIntentSchema.parse({
+      ...intent,
+      taskFilters: {
+        ...intent.taskFilters,
+        projectKeys: validSelection
+          ? [selectedProject]
+          : explicitProjects,
+      },
+      ambiguities,
+      clarifications,
+    });
+  }
+
+  return InterpretedIntentSchema.parse({
+    ...intent,
+    taskFilters: {
+      ...intent.taskFilters,
+      projectKeys: [],
+    },
+    ambiguities: [
+      ...ambiguities.slice(0, 9),
+      {
+        code: "UNRESOLVED_PROJECT_REFERENCE",
+        field: "taskFilters.projectKeys",
+        message:
+          "The referenced project is unclear. Select a project before execution.",
+        severity: "blocking",
+      },
+    ],
+    clarifications: [
+      ...clarifications.slice(0, 5),
+      {
+        id: "project_scope_clarification",
+        field: "projectKeyFilter",
+        prompt: "Which project do you mean?",
+        reason:
+          "Project scope must be explicitly resolved before execution.",
+        required: true,
+        defaultValue: "unresolved",
+        options: [
+          {
+            value: "WIE",
+            label: "WebIntent Engine Core",
+            description: "Restrict tasks to WIE.",
+          },
+          {
+            value: "SAT",
+            label: "SpectoV Agent Adapter",
+            description: "Restrict tasks to SAT.",
+          },
+          {
+            value: "DAV",
+            label: "Deterministic Action Verifier",
+            description: "Restrict tasks to DAV.",
+          },
+        ],
+      },
+    ],
+    confidence: Math.min(intent.confidence, 0.55),
+  });
+}
+
 const STATUS_ALIASES: Array<{ status: IntentTaskStatus; pattern: RegExp }> = [
   { status: "backlog", pattern: /\bbacklog\b/i },
   { status: "todo", pattern: /\btodo\b|\bto-do\b|\bto do\b/i },
@@ -319,9 +414,8 @@ export function parseObjectiveDeterministically(
     interpretedAt: new Date().toISOString(),
   };
 
-  return InterpretedIntentSchema.parse(candidate);
+    return enforceProjectScope(InterpretedIntentSchema.parse(candidate));
 }
-
 /**
  * Applies user-selected clarification/constraint overrides while preserving
  * non-negotiable workspace safety invariants (capacity & availability).
@@ -346,7 +440,7 @@ export function applyIntentOverrides(
   }
 
   const nextProjectKeys =
-    overrides.projectKeyFilter !== undefined
+    overrides.projectKeyFilter != null
       ? overrides.projectKeyFilter
         ? [overrides.projectKeyFilter.toUpperCase()]
         : []
@@ -388,7 +482,7 @@ export function applyIntentOverrides(
     },
   };
 
-  return InterpretedIntentSchema.parse(nextIntent);
+  return enforceProjectScope(InterpretedIntentSchema.parse(nextIntent), overrides);
 }
 
 export function normalizeGeminiIntent(
@@ -419,5 +513,6 @@ export function normalizeGeminiIntent(
     interpretedAt: new Date().toISOString(),
   };
 
-  return InterpretedIntentSchema.parse(candidate);
+  return enforceProjectScope(InterpretedIntentSchema.parse(candidate));
 }
+

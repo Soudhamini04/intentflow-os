@@ -610,7 +610,7 @@ export function IntentWorkbench({
                     )}
                     aria-label="Constraint project filter"
                   >
-                    <option value="ALL">All Projects</option>
+                    <option value="ALL">Use Interpreted Scope</option>
                     <option value="WIE">WIE · WebIntent</option>
                     <option value="SAT">SAT · Agent Adapter</option>
                     <option value="DAV">DAV · Action Verifier</option>

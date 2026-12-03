@@ -691,3 +691,127 @@ test("Phase 4 Recovery Adapter: classifies DB RPC failure codes cleanly", () => 
   assert.equal(rec.strategy, "replan_from_fresh_snapshot");
   assert.equal(rec.recoverable, true);
 });
+
+
+test("Project ambiguity: unresolved reference blocks execution", () => {
+  const intent = parseObjectiveDeterministically(
+    "Assign the unassigned tasks in that project to available developers.",
+  );
+
+  const snapshot = buildWorkspaceSnapshot({
+    projects: makeProjects(),
+    tasks: makeTasks(),
+    members: makeMembers(),
+    referenceDate: REFERENCE_DATE,
+  });
+
+  const plan = planShortestValidWorkflow({
+    intent,
+    snapshot,
+    actorRole: "manager",
+  });
+
+  assert.equal(plan.status, "needs_clarification");
+  assert.equal(plan.executable, false);
+  assert.equal(plan.plannedAssignments.length, 0);
+  assert.equal(plan.steps.some((s) => s.mutatesState), false);
+});
+
+test("Project ambiguity: explicit selection restricts assignment scope", () => {
+  const base = parseObjectiveDeterministically(
+    "Assign the unassigned tasks in that project to available developers.",
+  );
+
+  const intent = applyIntentOverrides(base, {
+    projectKeyFilter: "WIE",
+  });
+
+  const snapshot = buildWorkspaceSnapshot({
+    projects: makeProjects(),
+    tasks: makeTasks(),
+    members: makeMembers(),
+    referenceDate: REFERENCE_DATE,
+  });
+
+  const plan = planShortestValidWorkflow({
+    intent,
+    snapshot,
+    actorRole: "manager",
+  });
+
+  assert.deepEqual(intent.taskFilters.projectKeys, ["WIE"]);
+  assert.equal(plan.status, "ready");
+  assert.equal(plan.executable, true);
+  assert.equal(plan.plannedAssignments.length, 1);
+  assert.equal(
+    plan.plannedAssignments[0].taskIdentifier,
+    "WIE-105",
+  );
+});
+
+test("Project ambiguity: invalid selection remains blocked", () => {
+  const base = parseObjectiveDeterministically(
+    "Assign the unassigned tasks in that project to available developers.",
+  );
+
+  for (const projectKeyFilter of [null, "unresolved", "INVALID"]) {
+    const intent = applyIntentOverrides(base, {
+      projectKeyFilter,
+    });
+
+    assert.ok(
+      intent.ambiguities.some(
+        (a) => a.severity === "blocking",
+      ),
+    );
+  }
+});
+
+test("Project ambiguity: workspace-wide objectives remain valid", () => {
+  const intent = parseObjectiveDeterministically(
+    "Assign all unassigned tasks to available developers.",
+  );
+
+  assert.deepEqual(intent.taskFilters.projectKeys, []);
+  assert.equal(
+    intent.ambiguities.some(
+      (a) => a.severity === "blocking",
+    ),
+    false,
+  );
+});
+
+
+
+test("Project scope: default null override preserves explicit SAT scope", () => {
+  const base = parseObjectiveDeterministically(
+    "Assign the unassigned tasks in the SAT project to available developers.",
+  );
+
+  const intent = applyIntentOverrides(base, {
+    projectKeyFilter: null,
+  });
+
+  assert.deepEqual(intent.taskFilters.projectKeys, ["SAT"]);
+
+  const snapshot = buildWorkspaceSnapshot({
+    projects: makeProjects(),
+    tasks: makeTasks(),
+    members: makeMembers(),
+    referenceDate: REFERENCE_DATE,
+  });
+
+  const plan = planShortestValidWorkflow({
+    intent,
+    snapshot,
+    actorRole: "manager",
+  });
+
+  assert.equal(plan.status, "ready");
+  assert.equal(plan.plannedAssignments.length, 1);
+  assert.equal(
+    plan.plannedAssignments[0].taskIdentifier,
+    "SAT-204",
+  );
+});
+
